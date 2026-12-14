@@ -1,0 +1,4493 @@
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::Instrument as _;
+
+use crate::api_client::{
+    ApiClient, ApiError, BatchLookupRequest, DiffRequest, FeedbackRequest, GraphRequest,
+    InForceRequest, LookupOutcome, LookupRequest, ResponseMetadata, SearchRequest, VerifyRequest,
+};
+use crate::metrics::ToolMetric;
+
+const MAX_QUERY_CHARS: usize = 4096;
+const MAX_CITATION_CHARS: usize = 512;
+const MAX_VERIFY_CITATIONS: usize = 50;
+const MAX_VERIFY_TEXT_BYTES: usize = 32 * 1024;
+const MAX_SOURCE_CHARS: usize = 64;
+const MAX_SOURCE_LIST_ITEMS: usize = 64;
+const MAX_DOC_ID_PART_CHARS: usize = 256;
+const MAX_LOOKUP_PATH_CHARS: usize = 1024;
+const MIN_SNIPPET_MAX_CHARS: u32 = 80;
+const MAX_SNIPPET_MAX_CHARS: u32 = 2000;
+/// Maximum pre-allocated initial capacity for formatted tool output strings (256 KiB),
+/// preventing OOM amplification when an upstream payload contains many tiny JSON entries.
+const MAX_FORMAT_INITIAL_CAPACITY: usize = 256 * 1024;
+
+#[inline]
+fn capped_string_capacity(estimated: usize) -> usize {
+    estimated.min(MAX_FORMAT_INITIAL_CAPACITY)
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolExecutionResult {
+    pub text: String,
+    pub structured_content: Option<Value>,
+    pub is_error: bool,
+    pub is_unauthorized: bool,
+}
+
+fn ensure_structured_object(value: Value) -> Value {
+    if value.is_object() {
+        value
+    } else {
+        json!({ "data": value })
+    }
+}
+
+fn tool_ok(text: String, structured: Value) -> ToolExecutionResult {
+    ToolExecutionResult {
+        text,
+        structured_content: Some(ensure_structured_object(structured)),
+        is_error: false,
+        is_unauthorized: false,
+    }
+}
+
+fn tool_err_from_api(err: ApiError) -> ToolExecutionResult {
+    ToolExecutionResult {
+        is_unauthorized: err.is_unauthorized(),
+        text: err.to_tool_message(),
+        structured_content: None,
+        is_error: true,
+    }
+}
+
+#[derive(Debug)]
+pub enum ToolDispatchError {
+    UnknownTool(String),
+    InvalidParams(String),
+}
+
+pub fn cached_tools_list_result() -> &'static Value {
+    static TOOLS_LIST_RESULT: OnceLock<Value> = OnceLock::new();
+    TOOLS_LIST_RESULT.get_or_init(|| json!({ "tools": list_tool_definitions() }))
+}
+
+pub fn list_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "search_law",
+            "title": "Search French & EU Law",
+            "description": "Search French & EU law (droit français & UE): Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS/Judilibre), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU across 35 official open-data corpora. Returns titles, legal state, snippets, governing visas, and authority badges by default; set include_contents=true for full bodies.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["query"],
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 4096,
+                        "description": "Natural language legal query, keywords, or exact legal citation (e.g. 'responsabilité délictuelle article 1240 code civil')."
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["fast", "hybrid"],
+                        "default": "fast",
+                        "description": "Retrieval mode: 'fast' (keyword and exact citation matching) or 'hybrid' (adds semantic reranking for conceptual queries)."
+                    },
+                    "date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional temporal anchor in YYYY-MM-DD format to filter legal texts in force at that date (alias: 'as_of_date')."
+                    },
+                    "as_of_date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional alias for 'date' in YYYY-MM-DD format to filter legal texts in force at that date."
+                    },
+                    "decision_date_from": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional inclusive lower bound on decision/publication date in YYYY-MM-DD format. Composes AND with 'date'; undated documents are excluded when set."
+                    },
+                    "decision_date_to": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional inclusive upper bound on decision/publication date in YYYY-MM-DD format (must be >= decision_date_from when both are set). Composes AND with 'date'; undated documents are excluded when set."
+                    },
+                    "authority_level": {
+                        "type": "string",
+                        "enum": ["all", "published", "landmark"],
+                        "default": "all",
+                        "description": "Optional judicial authority filter: 'all' (default, no filter), 'published' (published/Bulletin/Lebon/CONSTIT rulings), or 'landmark' (plenary formations such as Assemblée plénière, Chambre mixte, Conseil d'État Assemblée/Section, and CONSTIT)."
+                    },
+                    "cites": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Optional citation filter restricting results to documents that cite the given canonical doc_id (e.g. 'LEGI:LEGIARTI000032041571') or natural legal citation (e.g. 'art. 1240 C. civ.')."
+                    },
+                    "sources": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "description": "Optional allowlist of dataset source codes to search (e.g. ['LEGI', 'CASS', 'EURLEX']). Use list_sources to discover available codes."
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "description": "Optional list of dataset source codes to exclude from search results (e.g. ['SPPART', 'SPPRO'])."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "default": 10,
+                        "description": "Maximum number of ranked hits to return (1 to 50, default 10)."
+                    },
+                    "include_contents": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, hydrate returned hits with full canonical text bodies and archive provenance."
+                    },
+                    "include_snippets": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default when include_contents is false/omitted), return canonical title, state, kind, and query-relevant snippet/highlights without full bodies."
+                    },
+                    "snippet_max_chars": {
+                        "type": "integer",
+                        "minimum": 80,
+                        "maximum": 2000,
+                        "default": 400,
+                        "description": "Maximum snippet length in characters when include_snippets is enabled (80 to 2000, default 400)."
+                    },
+                    "include_visas": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default when include_contents is false/omitted), attach up to 5 inline governing cited authorities (visas) on court/ruling hits (official URLs included in structuredContent)."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "get_document",
+            "title": "Get Legal Document",
+            "description": "Fetch a canonical French or EU legal document record (title, full text body, effective dates, legal state, and archive provenance) by either 'doc_id' shorthand (e.g. 'LEGI:LEGIARTI000032041571') OR ('source' + 'id'). If multiple versions match the ID, surfaces candidate_paths so you can disambiguate with 'path' or set 'all' to true.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "doc_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'). Provide either 'doc_id' OR both 'source' and 'id'."
+                    },
+                    "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Dataset source code (e.g. 'LEGI', 'CASS', 'JORF', 'EURLEX'). Required when 'doc_id' is omitted."
+                    },
+                    "id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canonical document identifier within the source (e.g. 'LEGIARTI000032041571'). Required when 'doc_id' is omitted."
+                    },
+                    "path": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Optional canonical archive member path used to disambiguate when multiple versions share the same ID."
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, return all matching document versions/paths instead of an ambiguous disambiguation list."
+                    },
+                    "include_fate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, compute deterministic normative_fate (QPC constitutional review, supreme-court citations, and verified appellate review (appellate_review) vs untyped higher_court_citations; open-world rule: no_recorded_review does not imply upheld or final)."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "get_documents_batch",
+            "title": "Batch Get Legal Documents",
+            "description": "Fetch 1 to 25 canonical French or EU legal documents in a single round-trip. Each item accepts either 'doc_id' (SOURCE:ID) or ('source' + 'id'), returning per-item ok, not_found, ambiguous (with candidate_paths), or error results.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["items"],
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 25,
+                        "description": "Ordered list of 1 to 25 lookup targets. Each entry must provide either 'doc_id' (SOURCE:ID) or both 'source' and 'id'.",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "doc_id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571')."
+                                },
+                                "source": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Dataset source code (e.g. 'LEGI', 'CASS', 'JORF', 'EURLEX'). Required when 'doc_id' is omitted."
+                                },
+                                "id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Canonical document identifier within the source. Required when 'doc_id' is omitted."
+                                },
+                                "path": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "description": "Optional canonical archive member path used to disambiguate multiple versions."
+                                },
+                                "all": {
+                                    "type": "boolean",
+                                    "default": false,
+                                    "description": "When true, return all matching document versions/paths for this item."
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "get_citations",
+            "title": "Traverse Legal Citations",
+            "description": "Traverse the legal citation graph for a canonical doc_id or natural legal citation to list texts it cites ('cites') or authorities that cite it ('cited_by'), with ranking, date, and source filters.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["direction"],
+                "properties": {
+                    "doc_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'). Provide either 'doc_id' OR 'citation'."
+                    },
+                    "citation": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Natural French or EU legal citation (e.g. 'art. 1240 C. civ.', 'Article L1235-3 du Code du travail') or logical_id. Provide either 'doc_id' OR 'citation'."
+                    },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["cites", "cited_by"],
+                        "description": "Graph traversal direction: 'cites' (outgoing references) or 'cited_by' (incoming citations)."
+                    },
+                    "date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional temporal anchor in YYYY-MM-DD format (alias: 'as_of_date')."
+                    },
+                    "as_of_date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional alias for 'date' in YYYY-MM-DD format."
+                    },
+                    "date_from": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional lower-bound publication date in YYYY-MM-DD format for incoming citations ('cited_by')."
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "enum": ["authority", "recent"],
+                        "default": "authority",
+                        "description": "Ranking order for incoming citations ('cited_by'): 'authority' (most-cited landmarks / plenary courts first) or 'recent' (most recent rulings first)."
+                    },
+                    "sources": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "description": "Optional allowlist of source codes for returned citations."
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "description": "Optional list of source codes to exclude from returned citations."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 25,
+                        "description": "Maximum number of citation edges to return (1 to 100, default 25)."
+                    },
+                    "per_source_limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Optional per-source cap (1 to 50, applies to 'cited_by') so one prolific court or dataset does not crowd out other sources."
+                    },
+                    "include_titles": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "When true (default), hydrate returned citation hits with canonical titles and legal states where available."
+                    },
+                    "include_fate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true (for 'cited_by'), compute deterministic normative_fate for the target document (QPC review and verified appellate review (appellate_review) vs untyped higher_court_citations; no_recorded_review does not imply upheld or final)."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "check_in_force",
+            "title": "Check Statute In Force",
+            "description": "Deterministically verify whether a French or EU statute or canonical doc_id is in_force, abrogated, superseded, not_yet_in_force, or unknown on an optional as_of_date, returning the active version, replacement target, and version timeline.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "doc_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'). Provide either 'doc_id' OR 'citation'."
+                    },
+                    "citation": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Natural French or EU statutory citation (e.g. 'art. 1240 C. civ.', 'art. 1382 C. civ.', 'Article L1235-3 du Code du travail') or logical_id. Provide either 'doc_id' OR 'citation'."
+                    },
+                    "as_of_date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional reference date in YYYY-MM-DD format at which to check legal validity (defaults to current law; alias: 'date')."
+                    },
+                    "date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional alias for 'as_of_date' in YYYY-MM-DD format at which to check legal validity."
+                    },
+                    "include_fate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, also compute deterministic normative_fate (Conseil constitutionnel QPC review and supreme-court citations) alongside temporal in-force status."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "verify_citations",
+            "title": "Verify Legal Citations",
+            "description": "Batch cite-check 1 to 50 French/EU legal citations or extract and verify citations from raw draft text in one call. Detects valid_in_force, abrogated, superseded, not_yet_in_force, wrong_code, not_found, and ambiguous citations with official URLs and suggested fixes.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "citations": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "items": { "type": "string", "minLength": 1, "maxLength": 512 },
+                        "description": "Ordered list of 1 to 50 legal citations or canonical doc_ids to verify. Provide either 'citations' OR 'text'."
+                    },
+                    "text": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 32768,
+                        "description": "Raw draft legal brief or memo text (up to 32 KiB) from which Dacrel will extract and verify citations automatically. Provide either 'citations' OR 'text'."
+                    },
+                    "as_of_date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional reference date in YYYY-MM-DD format at which to check legal validity (defaults to current law; alias: 'date')."
+                    },
+                    "date": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional alias for 'as_of_date' in YYYY-MM-DD format at which to check legal validity."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "diff_versions",
+            "title": "Diff Statutory Versions",
+            "description": "Deterministically redline two versions of a French or EU legal text by citation across dates ('citation' + 'date_from' [+ optional 'date_to']) or directly between two canonical doc_ids ('doc_id_a' + 'doc_id_b').",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "citation": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 512,
+                        "description": "Natural French or EU statutory citation to compare across dates (e.g. 'article 1112-1 du code civil'). Provide either ('citation' + 'date_from' [+ optional 'date_to']) OR ('doc_id_a' + 'doc_id_b')."
+                    },
+                    "date_from": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Baseline date in YYYY-MM-DD format for the 'from' version when comparing by 'citation'."
+                    },
+                    "date_to": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional target date in YYYY-MM-DD format for the 'to' version when comparing by 'citation' (defaults to current law if omitted)."
+                    },
+                    "doc_id_a": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canonical 'before' document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032040787'). Must be paired with 'doc_id_b'."
+                    },
+                    "doc_id_b": {
+                        "type": "string",
+                        "minLength": 1,
+                        "description": "Canonical 'after' document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000036829828'). Must be paired with 'doc_id_a'."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "list_sources",
+            "title": "List Legal Sources",
+            "description": "List publicly enabled French and EU legal datasets available through the Dacrel API, including source codes, descriptions, publisher attributions, official_url, update_cadence, doc_id_example, and index totals.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "get_account_balance",
+            "title": "Get Account Balance",
+            "description": "Retrieve the authenticated Dacrel account's credit balance (in micro-credits), currency, pricing schedule, and 30-day usage summary.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {}
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+        json!({
+            "name": "send_feedback",
+            "title": "Send Feedback to Dacrel",
+            "description": "Submit optional user feedback (bug report, missing document, wrong citation, auth issue, feature request, or question) to the Dacrel team (0 credits). Makes no changes to user accounts, billing, or legal records. Never include client names, personal data, or confidential case facts.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["kind", "message"],
+                "properties": {
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "bug",
+                            "missing_document",
+                            "wrong_citation",
+                            "auth_issue",
+                            "feature_request",
+                            "question",
+                            "other"
+                        ],
+                        "description": "Category of feedback or issue being reported."
+                    },
+                    "message": {
+                        "type": "string",
+                        "minLength": 10,
+                        "maxLength": 2000,
+                        "description": "Concise description of the issue, missing text, or question (10 to 2000 characters). Do NOT include client PII or confidential case details."
+                    },
+                    "doc_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 256,
+                        "description": "Optional canonical document ID involved (e.g. 'LEGI:LEGIARTI000032041571')."
+                    },
+                    "source": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Optional dataset source code involved (e.g. 'LEGI', 'CASS', 'BOFIP', 'EURLEX')."
+                    },
+                    "related_request_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Optional X-Request-Id from a previous Dacrel API/MCP call to help diagnose the issue."
+                    },
+                    "contact_email": {
+                        "type": "string",
+                        "minLength": 5,
+                        "maxLength": 254,
+                        "description": "Optional reply email address (defaults to the authenticated account's email when signed in)."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }),
+    ]
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchLawArgs {
+    query: String,
+    mode: Option<String>,
+    date: Option<String>,
+    as_of_date: Option<String>,
+    decision_date_from: Option<String>,
+    decision_date_to: Option<String>,
+    authority_level: Option<String>,
+    cites: Option<String>,
+    sources: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    limit: Option<u32>,
+    include_contents: Option<bool>,
+    include_snippets: Option<bool>,
+    snippet_max_chars: Option<u32>,
+    include_visas: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetDocumentArgs {
+    doc_id: Option<String>,
+    source: Option<String>,
+    id: Option<String>,
+    path: Option<String>,
+    all: Option<bool>,
+    include_fate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetDocumentBatchItemArgs {
+    doc_id: Option<String>,
+    source: Option<String>,
+    id: Option<String>,
+    path: Option<String>,
+    all: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetDocumentsBatchArgs {
+    items: Vec<GetDocumentBatchItemArgs>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GetCitationsArgs {
+    doc_id: Option<String>,
+    citation: Option<String>,
+    direction: String,
+    date: Option<String>,
+    as_of_date: Option<String>,
+    date_from: Option<String>,
+    sort_by: Option<String>,
+    sources: Option<Vec<String>>,
+    exclude: Option<Vec<String>>,
+    limit: Option<u32>,
+    per_source_limit: Option<u32>,
+    include_titles: Option<bool>,
+    include_fate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckInForceArgs {
+    doc_id: Option<String>,
+    citation: Option<String>,
+    date: Option<String>,
+    as_of_date: Option<String>,
+    include_fate: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyCitationsArgs {
+    citations: Option<Vec<String>>,
+    text: Option<String>,
+    date: Option<String>,
+    as_of_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DiffVersionsArgs {
+    citation: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+    doc_id_a: Option<String>,
+    doc_id_b: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendFeedbackArgs {
+    kind: String,
+    message: String,
+    doc_id: Option<String>,
+    source: Option<String>,
+    related_request_id: Option<String>,
+    contact_email: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+pub async fn execute_tool(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    name: &str,
+    arguments: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let tool_label = ToolMetric::from_tool_name(name).as_str();
+    let span = tracing::info_span!(
+        "mcp.tool",
+        otel.kind = "internal",
+        mcp.tool_name = tool_label,
+        mcp.method = "tools/call",
+        request_id = tracing::field::Empty,
+        mcp.tool.is_error = tracing::field::Empty,
+        mcp.tool.outcome = tracing::field::Empty,
+    );
+    if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+        span.record("request_id", req_id);
+    }
+
+    async move {
+        let args = match arguments {
+            Value::Null => json!({}),
+            other => other,
+        };
+
+        let result = match name {
+            "search_law" => handle_search_law(client, bearer_token, request_id, args).await,
+            "get_document" => handle_get_document(client, bearer_token, request_id, args).await,
+            "get_documents_batch" => {
+                handle_get_documents_batch(client, bearer_token, request_id, args).await
+            }
+            "get_citations" => handle_get_citations(client, bearer_token, request_id, args).await,
+            "check_in_force" => handle_check_in_force(client, bearer_token, request_id, args).await,
+            "verify_citations" => {
+                handle_verify_citations(client, bearer_token, request_id, args).await
+            }
+            "diff_versions" => handle_diff_versions(client, bearer_token, request_id, args).await,
+            "list_sources" => handle_list_sources(client, bearer_token, request_id, args).await,
+            "get_account_balance" => {
+                handle_get_account_balance(client, bearer_token, request_id, args).await
+            }
+            "send_feedback" => handle_send_feedback(client, bearer_token, request_id, args).await,
+            other => Err(ToolDispatchError::UnknownTool(other.to_string())),
+        };
+
+        let current = tracing::Span::current();
+        match &result {
+            Ok(res) => {
+                current.record("mcp.tool.is_error", res.is_error);
+                current.record(
+                    "mcp.tool.outcome",
+                    if res.is_unauthorized {
+                        "unauthorized"
+                    } else if res.is_error {
+                        "tool_error"
+                    } else {
+                        "ok"
+                    },
+                );
+            }
+            Err(ToolDispatchError::UnknownTool(_)) => {
+                current.record("mcp.tool.is_error", true);
+                current.record("mcp.tool.outcome", "unknown_tool");
+            }
+            Err(ToolDispatchError::InvalidParams(_)) => {
+                current.record("mcp.tool.is_error", true);
+                current.record("mcp.tool.outcome", "invalid_params");
+            }
+        }
+
+        result
+    }
+    .instrument(span)
+    .await
+}
+
+async fn handle_search_law(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: SearchLawArgs = serde_json::from_value(raw_args)
+        .map_err(|e| ToolDispatchError::InvalidParams(format!("Invalid search_law arguments: {e}")))?;
+
+    if args.query.chars().any(char::is_control) {
+        return Err(ToolDispatchError::InvalidParams(
+            "search_law 'query' must not contain control characters.".to_string(),
+        ));
+    }
+
+    let query = args.query.trim().to_string();
+    if query.is_empty() {
+        return Err(ToolDispatchError::InvalidParams(
+            "search_law 'query' must be a non-empty string.".to_string(),
+        ));
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "search_law 'query' must not exceed {MAX_QUERY_CHARS} characters."
+        )));
+    }
+
+    if let Some(ref mode) = args.mode
+        && mode != "fast"
+        && mode != "hybrid"
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "search_law 'mode' must be 'fast' or 'hybrid', got '{mode}'."
+        )));
+    }
+
+    let date = resolve_temporal_date_alias(args.date, args.as_of_date, "search_law")?;
+    if let Some(ref d_from) = args.decision_date_from {
+        validate_iso_date_str(d_from, "search_law", "decision_date_from")
+            .map_err(ToolDispatchError::InvalidParams)?;
+    }
+    if let Some(ref d_to) = args.decision_date_to {
+        validate_iso_date_str(d_to, "search_law", "decision_date_to")
+            .map_err(ToolDispatchError::InvalidParams)?;
+    }
+    if let (Some(d_from), Some(d_to)) = (&args.decision_date_from, &args.decision_date_to)
+        && d_from > d_to
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "search_law 'decision_date_from' ({d_from}) must be <= 'decision_date_to' ({d_to})."
+        )));
+    }
+    let authority_level = match args.authority_level.as_deref() {
+        None => None,
+        Some(raw) => {
+            let norm = raw.trim().to_ascii_lowercase();
+            match norm.as_str() {
+                "all" => None,
+                "published" | "landmark" => Some(norm),
+                _ => {
+                    return Err(ToolDispatchError::InvalidParams(format!(
+                        "search_law 'authority_level' must be 'all', 'published', or 'landmark', got '{raw}'."
+                    )));
+                }
+            }
+        }
+    };
+    let cites = match args.cites {
+        None => None,
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(ToolDispatchError::InvalidParams(
+                    "search_law 'cites' must not contain control characters.".to_string(),
+                ));
+            }
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(ToolDispatchError::InvalidParams(
+                    "search_law 'cites' must be a non-empty string.".to_string(),
+                ));
+            }
+            if trimmed.chars().count() > MAX_CITATION_CHARS {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "search_law 'cites' must not exceed {MAX_CITATION_CHARS} characters."
+                )));
+            }
+            Some(trimmed)
+        }
+    };
+
+    if let Some(limit) = args.limit
+        && !(1..=50).contains(&limit)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "search_law 'limit' must be between 1 and 50, got {limit}."
+        )));
+    }
+
+    if let Some(max_chars) = args.snippet_max_chars
+        && !(MIN_SNIPPET_MAX_CHARS..=MAX_SNIPPET_MAX_CHARS).contains(&max_chars)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "search_law 'snippet_max_chars' must be between {MIN_SNIPPET_MAX_CHARS} and {MAX_SNIPPET_MAX_CHARS}, got {max_chars}."
+        )));
+    }
+
+    // Default include_snippets and include_visas to true whenever include_contents is false or
+    // omitted, so AI agents and lawyers receive titles, legal state, query-relevant snippets, and
+    // governing visas on court rulings without dumping full bodies.
+    let include_snippets = if args.include_contents == Some(true) {
+        args.include_snippets
+    } else {
+        Some(args.include_snippets.unwrap_or(true))
+    };
+    let include_visas = if args.include_contents == Some(true) {
+        args.include_visas
+    } else {
+        Some(args.include_visas.unwrap_or(true))
+    };
+
+    let req = SearchRequest {
+        query,
+        mode: args.mode,
+        date,
+        decision_date_from: args.decision_date_from,
+        decision_date_to: args.decision_date_to,
+        authority_level,
+        cites,
+        sources: clean_string_list(args.sources, "search_law", "sources")?,
+        exclude: clean_string_list(args.exclude, "search_law", "exclude")?,
+        limit: args.limit,
+        include_contents: args.include_contents,
+        include_snippets,
+        snippet_max_chars: args.snippet_max_chars,
+        include_visas,
+    };
+
+    match client.search(bearer_token, request_id, &req).await {
+        Ok(resp) => {
+            let text = format_search_response(&req.query, &resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+fn validate_source_code_str(raw: &str, context: &str, field: &str) -> Result<String, ToolDispatchError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: '{field}' must not contain control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SOURCE_CHARS
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: '{field}' must be 1..={MAX_SOURCE_CHARS} ASCII [A-Za-z0-9_-] characters."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_doc_id_part_str(raw: &str, context: &str, field: &str) -> Result<String, ToolDispatchError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: '{field}' must not contain control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DOC_ID_PART_CHARS {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: '{field}' must be between 1 and {MAX_DOC_ID_PART_CHARS} characters."
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: '{field}' must not start with '-'."
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_canonical_doc_id(raw: &str, context: &str) -> Result<String, ToolDispatchError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: 'doc_id' must not contain control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    let Some((src, doc)) = trimmed.split_once(':') else {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: 'doc_id' must use SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'), got '{trimmed}'."
+        )));
+    };
+    if src.is_empty() || doc.is_empty() || src != src.trim() || doc != doc.trim() {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: 'doc_id' must use non-empty SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'), got '{trimmed}'."
+        )));
+    }
+    validate_source_code_str(src, context, "doc_id source prefix")?;
+    validate_doc_id_part_str(doc, context, "doc_id identifier")?;
+    Ok(trimmed.to_string())
+}
+
+fn parse_lookup_args(
+    args: GetDocumentArgs,
+    context: &str,
+) -> Result<LookupRequest, ToolDispatchError> {
+    let path = match args.path {
+        Some(p) => {
+            if p.chars().any(char::is_control) {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "{context}: 'path' must not contain control characters."
+                )));
+            }
+            let trimmed = p.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "{context}: 'path' must not be empty when provided."
+                )));
+            }
+            if trimmed.chars().count() > MAX_LOOKUP_PATH_CHARS {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "{context}: 'path' must not exceed {MAX_LOOKUP_PATH_CHARS} characters."
+                )));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    if let Some(raw_doc_id) = args.doc_id {
+        if args.source.is_some() || args.id.is_some() {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "{context}: provide either 'doc_id' or ('source' + 'id'), not both."
+            )));
+        }
+
+        let normalized = validate_canonical_doc_id(&raw_doc_id, context)?;
+
+        return Ok(LookupRequest {
+            doc_id: Some(normalized),
+            source: None,
+            id: None,
+            path,
+            all: args.all,
+            include_fate: args.include_fate.filter(|&v| v),
+        });
+    }
+
+    match (args.source, args.id) {
+        (Some(raw_source), Some(raw_id)) => {
+            let source = validate_source_code_str(&raw_source, context, "source")?;
+            let id = validate_doc_id_part_str(&raw_id, context, "id")?;
+            Ok(LookupRequest {
+                doc_id: None,
+                source: Some(source),
+                id: Some(id),
+                path,
+                all: args.all,
+                include_fate: args.include_fate.filter(|&v| v),
+            })
+        }
+        _ => Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: provide either 'doc_id' (e.g. 'LEGI:LEGIARTI000032041571') or both 'source' and 'id'."
+        ))),
+    }
+}
+
+async fn handle_get_document(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: GetDocumentArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid get_document arguments: {e}"))
+    })?;
+
+    let req = parse_lookup_args(args, "get_document")?;
+    let target_label = req.display_label();
+
+    match client.lookup(bearer_token, request_id, &req).await {
+        Ok(resp) => match resp.data {
+            LookupOutcome::Found(value) => {
+                let text = format_lookup_response(&req, &value, &resp.meta);
+                Ok(tool_ok(text, value))
+            }
+            LookupOutcome::Ambiguous(amb) => {
+                let cap = capped_string_capacity(
+                    256usize.saturating_add(amb.candidate_paths.len().saturating_mul(64)),
+                );
+                let mut out = String::with_capacity(cap);
+                let _ = writeln!(
+                    out,
+                    "Ambiguous document lookup (HTTP 409) for {target_label} — multiple canonical paths match this ID."
+                );
+                if !amb.message.is_empty() {
+                    let _ = writeln!(out, "Details: {}", amb.message);
+                }
+                if let Some(ref req_id) = amb.request_id {
+                    let _ = writeln!(out, "X-Request-Id: {req_id}");
+                }
+                out.push_str("\ncandidate_paths:\n");
+                if amb.candidate_paths.is_empty() {
+                    out.push_str("- (none provided by server)\n");
+                } else {
+                    for (idx, p) in amb.candidate_paths.iter().enumerate() {
+                        let _ = writeln!(out, "{}. {p}", idx + 1);
+                    }
+                }
+                out.push_str(
+                    "\nNext step: Call get_document again with 'path' set to one of the candidate_paths above, or set 'all': true to retrieve every matching version.",
+                );
+                let structured = json!({
+                    "status": "ambiguous",
+                    "target": target_label,
+                    "message": amb.message,
+                    "candidate_paths": amb.candidate_paths,
+                    "request_id": amb.request_id,
+                });
+                Ok(tool_ok(out, structured))
+            }
+        },
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+async fn handle_get_documents_batch(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: GetDocumentsBatchArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid get_documents_batch arguments: {e}"))
+    })?;
+
+    if args.items.is_empty() || args.items.len() > 25 {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_documents_batch 'items' must contain between 1 and 25 entries, got {}.",
+            args.items.len()
+        )));
+    }
+
+    let mut items = Vec::with_capacity(args.items.len());
+    for (idx, item) in args.items.into_iter().enumerate() {
+        let context = format!("get_documents_batch items[{idx}]");
+        items.push(parse_lookup_args(
+            GetDocumentArgs {
+                doc_id: item.doc_id,
+                source: item.source,
+                id: item.id,
+                path: item.path,
+                all: item.all,
+                include_fate: None,
+            },
+            &context,
+        )?);
+    }
+
+    let req = BatchLookupRequest { items };
+
+    match client.documents_batch(bearer_token, request_id, &req).await {
+        Ok(resp) => {
+            let text = format_batch_lookup_response(&req, &resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+fn parse_target_ref_args(
+    doc_id: Option<String>,
+    citation: Option<String>,
+    context: &str,
+) -> Result<(Option<String>, Option<String>), ToolDispatchError> {
+    if doc_id.is_some() && citation.is_some() {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: provide either 'doc_id' or 'citation', not both."
+        )));
+    }
+    if let Some(raw_doc_id) = doc_id {
+        let normalized = validate_canonical_doc_id(&raw_doc_id, context)?;
+        return Ok((Some(normalized), None));
+    }
+    if let Some(raw_citation) = citation {
+        if raw_citation.chars().any(char::is_control) {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "{context}: 'citation' must not contain control characters."
+            )));
+        }
+        let trimmed = raw_citation.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "{context}: 'citation' must be a non-empty string."
+            )));
+        }
+        if trimmed.chars().count() > MAX_CITATION_CHARS {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "{context}: 'citation' must not exceed {MAX_CITATION_CHARS} characters."
+            )));
+        }
+        return Ok((None, Some(trimmed)));
+    }
+    Err(ToolDispatchError::InvalidParams(format!(
+        "{context}: provide either 'doc_id' (e.g. 'LEGI:LEGIARTI000032041571') or 'citation' (e.g. 'art. 1240 C. civ.')."
+    )))
+}
+
+async fn handle_get_citations(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: GetCitationsArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid get_citations arguments: {e}"))
+    })?;
+
+    let (doc_id, citation) = parse_target_ref_args(args.doc_id, args.citation, "get_citations")?;
+
+    if args.direction != "cites" && args.direction != "cited_by" {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_citations 'direction' must be 'cites' or 'cited_by', got '{}'.",
+            args.direction
+        )));
+    }
+
+    let date = resolve_temporal_date_alias(args.date, args.as_of_date, "get_citations")?;
+    if let Some(ref date_from) = args.date_from {
+        validate_iso_date_str(date_from, "get_citations", "date_from")
+            .map_err(ToolDispatchError::InvalidParams)?;
+    }
+    if let (Some(from), Some(to)) = (args.date_from.as_deref(), date.as_deref())
+        && from > to
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_citations: 'date_from' ({from}) must not be later than 'date' ({to})."
+        )));
+    }
+    if let Some(ref sort_by) = args.sort_by
+        && sort_by != "authority"
+        && sort_by != "recent"
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_citations 'sort_by' must be 'authority' or 'recent', got '{sort_by}'."
+        )));
+    }
+
+    if let Some(limit) = args.limit
+        && !(1..=100).contains(&limit)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_citations 'limit' must be between 1 and 100, got {limit}."
+        )));
+    }
+    if let Some(psl) = args.per_source_limit
+        && !(1..=50).contains(&psl)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_citations 'per_source_limit' must be between 1 and 50, got {psl}."
+        )));
+    }
+
+    let req = GraphRequest {
+        doc_id,
+        citation,
+        date,
+        date_from: args.date_from,
+        sort_by: args.sort_by,
+        sources: clean_string_list(args.sources, "get_citations", "sources")?,
+        exclude: clean_string_list(args.exclude, "get_citations", "exclude")?,
+        limit: args.limit,
+        per_source_limit: if args.direction == "cited_by" {
+            args.per_source_limit
+        } else {
+            None
+        },
+        include_titles: Some(args.include_titles.unwrap_or(true)),
+        include_fate: args.include_fate.filter(|&v| v),
+    };
+
+    let result = if args.direction == "cites" {
+        client.graph_cites(bearer_token, request_id, &req).await
+    } else {
+        client.graph_cited_by(bearer_token, request_id, &req).await
+    };
+
+    match result {
+        Ok(resp) => {
+            let text = format_graph_response(
+                req.display_target(),
+                &args.direction,
+                &resp.data,
+                &resp.meta,
+            );
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+async fn handle_check_in_force(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: CheckInForceArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid check_in_force arguments: {e}"))
+    })?;
+
+    let (doc_id, citation) = parse_target_ref_args(args.doc_id, args.citation, "check_in_force")?;
+
+    let as_of_date = resolve_temporal_date_alias(args.date, args.as_of_date, "check_in_force")?;
+
+    let req = InForceRequest {
+        doc_id,
+        citation,
+        date: as_of_date,
+        include_fate: args.include_fate.filter(|&v| v),
+    };
+
+    match client.in_force(bearer_token, request_id, &req).await {
+        Ok(resp) => {
+            let text = format_in_force_response(req.display_target(), &resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+async fn handle_verify_citations(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: VerifyCitationsArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid verify_citations arguments: {e}"))
+    })?;
+
+    if args.citations.is_some() && args.text.is_some() {
+        return Err(ToolDispatchError::InvalidParams(
+            "verify_citations: provide either 'citations' or 'text', not both.".to_string(),
+        ));
+    }
+
+    let as_of_date = resolve_temporal_date_alias(args.date, args.as_of_date, "verify_citations")?;
+
+    let (citations, text) = match (args.citations, args.text) {
+        (Some(raw_list), None) => {
+            if raw_list.is_empty() || raw_list.len() > MAX_VERIFY_CITATIONS {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "verify_citations 'citations' must contain between 1 and {MAX_VERIFY_CITATIONS} entries, got {}.",
+                    raw_list.len()
+                )));
+            }
+            let mut cleaned = Vec::with_capacity(raw_list.len());
+            for (idx, item) in raw_list.into_iter().enumerate() {
+                if item.chars().any(char::is_control) {
+                    return Err(ToolDispatchError::InvalidParams(format!(
+                        "verify_citations 'citations[{idx}]' must not contain control characters."
+                    )));
+                }
+                let trimmed = item.trim().to_string();
+                if trimmed.is_empty() {
+                    return Err(ToolDispatchError::InvalidParams(format!(
+                        "verify_citations 'citations[{idx}]' must be a non-empty string."
+                    )));
+                }
+                if trimmed.chars().count() > MAX_CITATION_CHARS {
+                    return Err(ToolDispatchError::InvalidParams(format!(
+                        "verify_citations 'citations[{idx}]' must not exceed {MAX_CITATION_CHARS} characters."
+                    )));
+                }
+                cleaned.push(trimmed);
+            }
+            (Some(cleaned), None)
+        }
+        (None, Some(raw_text)) => {
+            if raw_text
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            {
+                return Err(ToolDispatchError::InvalidParams(
+                    "verify_citations 'text' must not contain disallowed control characters."
+                        .to_string(),
+                ));
+            }
+            let trimmed = raw_text.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(ToolDispatchError::InvalidParams(
+                    "verify_citations 'text' must be a non-empty string.".to_string(),
+                ));
+            }
+            if trimmed.len() > MAX_VERIFY_TEXT_BYTES {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "verify_citations 'text' must not exceed {MAX_VERIFY_TEXT_BYTES} bytes."
+                )));
+            }
+            (None, Some(trimmed))
+        }
+        _ => {
+            return Err(ToolDispatchError::InvalidParams(
+                "verify_citations: provide either 'citations' (1..=50 items) or 'text' (draft brief text).".to_string(),
+            ));
+        }
+    };
+
+    let req = VerifyRequest {
+        citations,
+        text,
+        as_of_date,
+    };
+
+    match client.verify(bearer_token, request_id, &req).await {
+        Ok(resp) => {
+            let text = format_verify_response(&resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+async fn handle_diff_versions(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: DiffVersionsArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid diff_versions arguments: {e}"))
+    })?;
+
+    let has_doc_ids = args.doc_id_a.is_some() || args.doc_id_b.is_some();
+    let has_citation_mode =
+        args.citation.is_some() || args.date_from.is_some() || args.date_to.is_some();
+
+    if has_doc_ids && has_citation_mode {
+        return Err(ToolDispatchError::InvalidParams(
+            "diff_versions: provide either ('doc_id_a' + 'doc_id_b') OR ('citation' + 'date_from' [+ optional 'date_to']), not both.".to_string(),
+        ));
+    }
+
+    let req = if has_doc_ids {
+        let (Some(raw_a), Some(raw_b)) = (args.doc_id_a, args.doc_id_b) else {
+            return Err(ToolDispatchError::InvalidParams(
+                "diff_versions: both 'doc_id_a' and 'doc_id_b' are required when comparing canonical doc_ids.".to_string(),
+            ));
+        };
+        let doc_id_a = validate_canonical_doc_id(&raw_a, "diff_versions (doc_id_a)")?;
+        let doc_id_b = validate_canonical_doc_id(&raw_b, "diff_versions (doc_id_b)")?;
+        DiffRequest {
+            doc_id_a: Some(doc_id_a),
+            doc_id_b: Some(doc_id_b),
+            citation: None,
+            date_from: None,
+            date_to: None,
+        }
+    } else if has_citation_mode {
+        let Some(raw_citation) = args.citation else {
+            return Err(ToolDispatchError::InvalidParams(
+                "diff_versions: 'citation' is required when comparing by dates.".to_string(),
+            ));
+        };
+        if raw_citation.chars().any(char::is_control) {
+            return Err(ToolDispatchError::InvalidParams(
+                "diff_versions: 'citation' must not contain control characters.".to_string(),
+            ));
+        }
+        let citation = raw_citation.trim().to_string();
+        if citation.is_empty() {
+            return Err(ToolDispatchError::InvalidParams(
+                "diff_versions: 'citation' must be a non-empty string.".to_string(),
+            ));
+        }
+        if citation.chars().count() > MAX_CITATION_CHARS {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "diff_versions: 'citation' must not exceed {MAX_CITATION_CHARS} characters."
+            )));
+        }
+        let Some(date_from) = args.date_from else {
+            return Err(ToolDispatchError::InvalidParams(
+                "diff_versions: 'date_from' (YYYY-MM-DD) is required when comparing by 'citation'."
+                    .to_string(),
+            ));
+        };
+        validate_iso_date_str(&date_from, "diff_versions", "date_from")
+            .map_err(ToolDispatchError::InvalidParams)?;
+        if let Some(ref date_to) = args.date_to {
+            validate_iso_date_str(date_to, "diff_versions", "date_to")
+                .map_err(ToolDispatchError::InvalidParams)?;
+            if date_from.as_str() > date_to.as_str() {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "diff_versions: 'date_from' ({date_from}) must not be later than 'date_to' ({date_to})."
+                )));
+            }
+        }
+        DiffRequest {
+            doc_id_a: None,
+            doc_id_b: None,
+            citation: Some(citation),
+            date_from: Some(date_from),
+            date_to: args.date_to,
+        }
+    } else {
+        return Err(ToolDispatchError::InvalidParams(
+            "diff_versions: provide either ('citation' + 'date_from' [+ optional 'date_to']) OR ('doc_id_a' + 'doc_id_b').".to_string(),
+        ));
+    };
+
+    match client.diff(bearer_token, request_id, &req).await {
+        Ok(resp) => match resp.data {
+            LookupOutcome::Found(value) => {
+                let text = format_diff_response(&value, &resp.meta);
+                Ok(tool_ok(text, value))
+            }
+            LookupOutcome::Ambiguous(amb) => {
+                let target_label = match (&req.citation, &req.doc_id_a, &req.doc_id_b) {
+                    (Some(cit), _, _) => cit.clone(),
+                    (_, Some(a), Some(b)) => format!("{a} vs {b}"),
+                    _ => "(unknown)".to_string(),
+                };
+                let cap = capped_string_capacity(
+                    256usize.saturating_add(amb.candidate_paths.len().saturating_mul(64)),
+                );
+                let mut out = String::with_capacity(cap);
+                let _ = writeln!(
+                    out,
+                    "Ambiguous version diff (HTTP 409) for {target_label} — multiple canonical paths match a target ID."
+                );
+                if !amb.message.is_empty() {
+                    let _ = writeln!(out, "Details: {}", amb.message);
+                }
+                if let Some(ref req_id) = amb.request_id {
+                    let _ = writeln!(out, "X-Request-Id: {req_id}");
+                }
+                out.push_str("\ncandidate_paths:\n");
+                if amb.candidate_paths.is_empty() {
+                    out.push_str("- (none provided by server)\n");
+                } else {
+                    for (idx, p) in amb.candidate_paths.iter().enumerate() {
+                        let _ = writeln!(out, "{}. {p}", idx + 1);
+                    }
+                }
+                out.push_str(
+                    "\nNext step: Inspect candidate_paths with get_document (passing 'path'), then call diff_versions with canonical 'doc_id_a' and 'doc_id_b'.",
+                );
+                let structured = json!({
+                    "status": "ambiguous",
+                    "target": target_label,
+                    "message": amb.message,
+                    "candidate_paths": amb.candidate_paths,
+                    "request_id": amb.request_id,
+                });
+                Ok(tool_ok(out, structured))
+            }
+        },
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+async fn handle_list_sources(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let _args: EmptyArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid list_sources arguments: {e}"))
+    })?;
+
+    match client.list_sources(bearer_token, request_id).await {
+        Ok(resp) => {
+            let text = format_sources_response(&resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+async fn handle_get_account_balance(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let _args: EmptyArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid get_account_balance arguments: {e}"))
+    })?;
+
+    match client.account_balance(bearer_token, request_id).await {
+        Ok(resp) => {
+            let text = format_account_balance_response(&resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+const VALID_FEEDBACK_KINDS: [&str; 7] = [
+    "bug",
+    "missing_document",
+    "wrong_citation",
+    "auth_issue",
+    "feature_request",
+    "question",
+    "other",
+];
+
+async fn handle_send_feedback(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: SendFeedbackArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid send_feedback arguments: {e}"))
+    })?;
+
+    let kind = args.kind.trim().to_ascii_lowercase();
+    if !VALID_FEEDBACK_KINDS.contains(&kind.as_str()) {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "send_feedback 'kind' must be one of: {}.",
+            VALID_FEEDBACK_KINDS.join(", ")
+        )));
+    }
+
+    if args
+        .message
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(ToolDispatchError::InvalidParams(
+            "send_feedback 'message' must not contain disallowed control characters.".to_string(),
+        ));
+    }
+    let message = args.message.trim().to_string();
+    let msg_chars = message.chars().count();
+    if !(10..=2000).contains(&msg_chars) {
+        return Err(ToolDispatchError::InvalidParams(
+            "send_feedback 'message' must be between 10 and 2000 characters.".to_string(),
+        ));
+    }
+
+    let doc_id = match args.doc_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            if v.chars().count() > 256 || v.chars().any(char::is_control) {
+                return Err(ToolDispatchError::InvalidParams(
+                    "send_feedback 'doc_id' must be <= 256 non-control characters.".to_string(),
+                ));
+            }
+            Some(v.to_string())
+        }
+        None => None,
+    };
+
+    let source = match args.source.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => {
+            if v.len() > 64
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Err(ToolDispatchError::InvalidParams(
+                    "send_feedback 'source' must be an ASCII source code (<= 64 chars)."
+                        .to_string(),
+                ));
+            }
+            Some(v.to_ascii_uppercase())
+        }
+        None => None,
+    };
+
+    let related_request_id = match args
+        .related_request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(v) => {
+            if v.len() > 64
+                || !v
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(ToolDispatchError::InvalidParams(
+                    "send_feedback 'related_request_id' must be an ASCII token [A-Za-z0-9._-] (<= 64 chars)."
+                        .to_string(),
+                ));
+            }
+            Some(v.to_string())
+        }
+        None => None,
+    };
+
+    let contact_email = match args
+        .contact_email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(v) => {
+            if v.len() < 5
+                || v.len() > 254
+                || v.chars().any(|c| c.is_control() || c.is_whitespace())
+                || !v.contains('@')
+            {
+                return Err(ToolDispatchError::InvalidParams(
+                    "send_feedback 'contact_email' must be a valid email address.".to_string(),
+                ));
+            }
+            Some(v.to_string())
+        }
+        None => None,
+    };
+
+    let req = FeedbackRequest {
+        kind,
+        message,
+        contact_email,
+        doc_id,
+        source,
+        related_request_id,
+    };
+
+    match client.submit_feedback(bearer_token, request_id, &req).await {
+        Ok(resp) => {
+            let text = format_feedback_response(&resp.data, &resp.meta);
+            Ok(tool_ok(text, resp.data))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+fn format_feedback_response(data: &Value, meta: &ResponseMetadata) -> String {
+    let feedback_id = data
+        .get("feedback_id")
+        .and_then(Value::as_str)
+        .unwrap_or("(unknown)");
+    let deduplicated = data
+        .get("deduplicated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let note = data
+        .get("note")
+        .and_then(Value::as_str)
+        .unwrap_or("Feedback recorded by Dacrel.");
+
+    let mut out = String::with_capacity(256);
+    if deduplicated {
+        let _ = writeln!(out, "Feedback already recorded (deduplicated): {feedback_id}");
+    } else {
+        let _ = writeln!(out, "Feedback received: {feedback_id}");
+    }
+    let _ = writeln!(out, "Status: received (0 credits charged)");
+    let _ = writeln!(out, "{note}");
+    append_response_metadata(&mut out, data, meta);
+    out
+}
+
+fn is_leap_year(year: u32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: u32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn validate_iso_date_str(date: &str, scope: &str, field: &str) -> Result<(), String> {
+    let bytes = date.as_bytes();
+    let valid_shape = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit);
+
+    if !valid_shape {
+        return Err(format!(
+            "{scope} '{field}' must use YYYY-MM-DD format, got '{date}'."
+        ));
+    }
+
+    let year: u32 = date[0..4].parse().unwrap_or(0);
+    let month: u32 = date[5..7].parse().unwrap_or(0);
+    let day: u32 = date[8..10].parse().unwrap_or(0);
+    let max_day = days_in_month(year, month);
+    if year == 0 || max_day == 0 || !(1..=max_day).contains(&day) {
+        return Err(format!(
+            "{scope} '{field}' is not a valid calendar date: '{date}'."
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_temporal_date_alias(
+    date: Option<String>,
+    as_of_date: Option<String>,
+    tool: &str,
+) -> Result<Option<String>, ToolDispatchError> {
+    if let Some(ref d) = date {
+        validate_iso_date_str(d, tool, "date").map_err(ToolDispatchError::InvalidParams)?;
+    }
+    if let Some(ref d) = as_of_date {
+        validate_iso_date_str(d, tool, "as_of_date").map_err(ToolDispatchError::InvalidParams)?;
+    }
+    match (date, as_of_date) {
+        (Some(d), Some(a)) if d != a => Err(ToolDispatchError::InvalidParams(format!(
+            "{tool}: 'date' ({d}) and 'as_of_date' ({a}) conflict; provide one or identical YYYY-MM-DD values."
+        ))),
+        (Some(d), _) => Ok(Some(d)),
+        (None, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn clean_string_list(
+    list: Option<Vec<String>>,
+    context: &str,
+    field: &str,
+) -> Result<Option<Vec<String>>, ToolDispatchError> {
+    match list {
+        None => Ok(None),
+        Some(items) => {
+            if items.len() > MAX_SOURCE_LIST_ITEMS {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "{context}: '{field}' must not exceed {MAX_SOURCE_LIST_ITEMS} entries."
+                )));
+            }
+            let mut cleaned = Vec::with_capacity(items.len());
+            for item in items {
+                let validated = validate_source_code_str(&item, context, field).map_err(|_| {
+                    ToolDispatchError::InvalidParams(format!(
+                        "{context}: invalid source code '{item}' in '{field}' (must be 1..={MAX_SOURCE_CHARS} ASCII [A-Za-z0-9_-] characters; call list_sources to inspect valid codes)."
+                    ))
+                })?;
+                cleaned.push(validated);
+            }
+            Ok(Some(cleaned))
+        }
+    }
+}
+
+fn str_field<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn estimate_doc_body_len(doc: &Value) -> usize {
+    doc.as_object()
+        .and_then(|obj| {
+            str_field(obj, "body")
+                .or_else(|| str_field(obj, "excerpt"))
+                .or_else(|| str_field(obj, "snippet"))
+        })
+        .map(str::len)
+        .unwrap_or(0)
+}
+
+fn format_search_response(query: &str, value: &Value, _meta: &ResponseMetadata) -> String {
+    let results = value
+        .get("results")
+        .or_else(|| value.get("hits"))
+        .and_then(Value::as_array);
+
+    let count = results.map(|r| r.len()).unwrap_or(0);
+    let body_bytes: usize = results
+        .map(|items| {
+            items
+                .iter()
+                .fold(0usize, |acc, item| acc.saturating_add(estimate_doc_body_len(item)))
+        })
+        .unwrap_or(0);
+    let cap = capped_string_capacity(
+        256usize
+            .saturating_add(count.saturating_mul(320))
+            .saturating_add(body_bytes),
+    );
+    let mut out = String::with_capacity(cap);
+    let _ = writeln!(out, "Search results for \"{query}\" ({count} hits)");
+
+    if let Some(filters) = value.get("filters").and_then(Value::as_object) {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(v) = str_field(filters, "decision_date_from") {
+            parts.push(format!("decision_date_from={v}"));
+        }
+        if let Some(v) = str_field(filters, "decision_date_to") {
+            parts.push(format!("decision_date_to={v}"));
+        }
+        if let Some(v) = str_field(filters, "authority_level") {
+            parts.push(format!("authority_level={v}"));
+        }
+        if let Some(v) = str_field(filters, "cites") {
+            parts.push(format!("cites={v}"));
+        }
+        if !parts.is_empty() {
+            let _ = writeln!(out, "Filters: {}", parts.join(" | "));
+        }
+    }
+
+    match results {
+        Some(items) if !items.is_empty() => {
+            for (idx, item) in items.iter().enumerate() {
+                out.push('\n');
+                format_hit_item(&mut out, idx + 1, item);
+            }
+        }
+        Some(_) => {
+            out.push_str(
+                "\nNo matching legal documents found. Try broadening the query, relaxing filters (date/decision_date/authority_level/sources), or using mode: \"hybrid\".\n",
+            );
+        }
+        None => {
+            out.push('\n');
+            out.push_str(
+                &serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+            );
+        }
+    }
+
+    out
+}
+
+fn format_hit_item(out: &mut String, rank: usize, item: &Value) {
+    let Some(obj) = item.as_object() else {
+        let _ = writeln!(out, "{rank}. {item}");
+        return;
+    };
+
+    let source = str_field(obj, "source");
+    let id = str_field(obj, "id");
+
+    let _ = write!(out, "{rank}. ");
+    if let Some(did) = str_field(obj, "doc_id") {
+        out.push_str(did);
+    } else if let (Some(s), Some(i)) = (source, id) {
+        out.push_str(s);
+        out.push(':');
+        out.push_str(i);
+    } else {
+        out.push_str("(unknown doc_id)");
+    }
+    if let Some(title) = str_field(obj, "title") {
+        out.push_str(" — ");
+        out.push_str(title);
+    }
+    out.push('\n');
+
+    let has_authority_badge = obj
+        .get("authority")
+        .and_then(Value::as_object)
+        .and_then(format_authority_summary)
+        .is_some();
+
+    let mut wrote_meta = false;
+    let mut write_sep = |out: &mut String| {
+        if !wrote_meta {
+            out.push_str("   ");
+            wrote_meta = true;
+        } else {
+            out.push_str(" | ");
+        }
+    };
+    if let Some(kind) = str_field(obj, "kind") {
+        write_sep(out);
+        let _ = write!(out, "kind: {kind}");
+    }
+    if let Some(state) = str_field(obj, "state") {
+        write_sep(out);
+        let _ = write!(out, "state: {state}");
+    }
+    if let Some(date_start) = str_field(obj, "date_start") {
+        write_sep(out);
+        let _ = write!(out, "date_start: {date_start}");
+    }
+    if let Some(date_end) = str_field(obj, "date_end") {
+        write_sep(out);
+        let _ = write!(out, "date_end: {date_end}");
+    }
+    if let Some(pub_date) = str_field(obj, "pub_date") {
+        write_sep(out);
+        let _ = write!(out, "pub_date: {pub_date}");
+    }
+    if !has_authority_badge {
+        if obj
+            .get("is_published_landmark")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            write_sep(out);
+            out.push_str("landmark");
+        }
+        if obj
+            .get("is_plenary_court")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            write_sep(out);
+            out.push_str("plenary");
+        }
+    }
+    if wrote_meta {
+        out.push('\n');
+    }
+
+    if let Some(url) = str_field(obj, "official_url") {
+        let _ = writeln!(out, "   official_url: {url}");
+    }
+
+    if let Some(attr) = str_field(obj, "attribution") {
+        let _ = writeln!(out, "   attribution: {attr}");
+    }
+
+    if let Some(auth) = obj.get("authority").and_then(Value::as_object)
+        && let Some(line) = format_authority_summary(auth)
+    {
+        let _ = writeln!(out, "   Authority: {line}");
+    }
+
+    if let Some(body) = str_field(obj, "body") {
+        out.push_str("   text: ");
+        out.push_str(body);
+        out.push('\n');
+    } else {
+        let snippet = str_field(obj, "snippet").or_else(|| str_field(obj, "excerpt"));
+        if let Some(s) = snippet {
+            out.push_str("   snippet: ");
+            out.push_str(s);
+            out.push('\n');
+        }
+        if let Some(arr) = obj.get("highlights").and_then(Value::as_array) {
+            let mut wrote_hl = false;
+            for hl in arr.iter().filter_map(Value::as_str).map(str::trim) {
+                if hl.is_empty() || snippet == Some(hl) {
+                    continue;
+                }
+                if !wrote_hl {
+                    out.push_str("   highlights: ");
+                    wrote_hl = true;
+                } else {
+                    out.push_str(" | ");
+                }
+                out.push_str(hl);
+            }
+            if wrote_hl {
+                out.push('\n');
+            }
+        }
+    }
+
+    if let Some(visas) = obj.get("cited_authorities").and_then(Value::as_array) {
+        let mut wrote_visas = false;
+        for visa in visas {
+            let Some(vobj) = visa.as_object() else {
+                continue;
+            };
+            let title = str_field(vobj, "title");
+            let doc_id = str_field(vobj, "doc_id");
+            let label = match (title, doc_id) {
+                (Some(t), Some(d)) => format!("{t} ({d})"),
+                (Some(t), None) => t.to_string(),
+                (None, Some(d)) => d.to_string(),
+                (None, None) => continue,
+            };
+            if !wrote_visas {
+                out.push_str("   Visas: ");
+                wrote_visas = true;
+            } else {
+                out.push_str(" | ");
+            }
+            out.push_str(&label);
+        }
+        if wrote_visas {
+            out.push('\n');
+        }
+    }
+}
+
+fn format_lookup_response(req: &LookupRequest, value: &Value, meta: &ResponseMetadata) -> String {
+    let docs_opt = value
+        .get("documents")
+        .or_else(|| value.get("results"))
+        .and_then(Value::as_array);
+    let body_bytes = if let Some(docs) = docs_opt {
+        docs.iter()
+            .fold(0usize, |acc, doc| acc.saturating_add(estimate_doc_body_len(doc)))
+            .saturating_add(docs.len().saturating_mul(320))
+    } else if let Some(doc) = value.get("document").filter(|v| v.is_object()) {
+        estimate_doc_body_len(doc).saturating_add(320)
+    } else {
+        estimate_doc_body_len(value).saturating_add(320)
+    };
+    let mut out = String::with_capacity(capped_string_capacity(256usize.saturating_add(body_bytes)));
+    let target_label = req.display_label();
+    append_response_metadata(&mut out, value, meta);
+
+    let mut fate_rendered = false;
+    if let Some(docs) = docs_opt {
+        let _ = writeln!(
+            out,
+            "Document lookup {target_label} ({} record(s))",
+            docs.len()
+        );
+        for (idx, doc) in docs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str("\n---\n");
+            }
+            out.push('\n');
+            format_canonical_document(&mut out, doc);
+        }
+    } else if let Some(doc) = value.get("document").filter(|v| v.is_object()) {
+        format_canonical_document(&mut out, doc);
+    } else if value.is_object() {
+        format_canonical_document(&mut out, value);
+        fate_rendered = value.get("normative_fate").and_then(Value::as_object).is_some();
+    } else {
+        out.push_str(&serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
+    }
+
+    if !fate_rendered
+        && let Some(fate) = value.get("normative_fate").and_then(Value::as_object)
+    {
+        out.push('\n');
+        format_normative_fate_section(&mut out, fate);
+    }
+
+    append_attribution_value(&mut out, value.get("attribution"));
+    out
+}
+
+fn format_batch_lookup_response(
+    req: &BatchLookupRequest,
+    value: &Value,
+    meta: &ResponseMetadata,
+) -> String {
+    let results = value.get("results").and_then(Value::as_array);
+
+    let total = results.map(|r| r.len()).unwrap_or(req.items.len());
+    let mut ok_count = 0usize;
+    let mut not_found_count = 0usize;
+    let mut ambiguous_count = 0usize;
+    let mut error_count = 0usize;
+    let mut body_bytes = 0usize;
+
+    if let Some(list) = results {
+        for item in list {
+            match item.get("status").and_then(Value::as_str) {
+                Some("ok") => {
+                    ok_count += 1;
+                    if let Some(docs) = item.get("documents").and_then(Value::as_array) {
+                        for doc in docs {
+                            body_bytes = body_bytes
+                                .saturating_add(estimate_doc_body_len(doc))
+                                .saturating_add(256);
+                        }
+                    } else if let Some(doc) = item.get("document") {
+                        body_bytes = body_bytes
+                            .saturating_add(estimate_doc_body_len(doc))
+                            .saturating_add(256);
+                    }
+                }
+                Some("not_found") => not_found_count += 1,
+                Some("ambiguous") => ambiguous_count += 1,
+                _ => error_count += 1,
+            }
+        }
+    }
+
+    let cap = capped_string_capacity(
+        256usize
+            .saturating_add(total.saturating_mul(192))
+            .saturating_add(body_bytes),
+    );
+    let mut out = String::with_capacity(cap);
+    let _ = write!(
+        out,
+        "Batch document lookup ({total} item(s): {ok_count} ok, {not_found_count} not_found, {ambiguous_count} ambiguous"
+    );
+    if error_count > 0 {
+        let _ = write!(out, ", {error_count} error");
+    }
+    out.push_str(")\n");
+
+    append_response_metadata(&mut out, value, meta);
+
+    match results {
+        Some(list) if !list.is_empty() => {
+            for (pos, item) in list.iter().enumerate() {
+                let idx = item
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(pos);
+                let obj = item.as_object();
+                let source = obj.and_then(|o| str_field(o, "source"));
+                let id = obj.and_then(|o| str_field(o, "id"));
+                let status = obj
+                    .and_then(|o| str_field(o, "status"))
+                    .unwrap_or("unknown");
+
+                let _ = write!(out, "\n=== [#{idx}] ");
+                if let Some(did) = obj.and_then(|o| str_field(o, "doc_id")) {
+                    out.push_str(did);
+                } else if let (Some(s), Some(i)) = (source, id) {
+                    out.push_str(s);
+                    out.push(':');
+                    out.push_str(i);
+                } else if let Some(req_item) = req.items.get(idx) {
+                    out.push_str(&req_item.display_label());
+                } else {
+                    out.push_str("(unknown)");
+                }
+                let _ = writeln!(out, " — status: {status} ===");
+
+                match status {
+                    "ok" => {
+                        if let Some(docs) = item.get("documents").and_then(Value::as_array) {
+                            if docs.is_empty() {
+                                out.push_str("(no document records returned)\n");
+                            } else {
+                                for (doc_i, doc) in docs.iter().enumerate() {
+                                    if doc_i > 0 {
+                                        out.push_str("\n---\n");
+                                    }
+                                    format_canonical_document(&mut out, doc);
+                                }
+                            }
+                        } else if let Some(doc) = item.get("document").filter(|v| v.is_object()) {
+                            format_canonical_document(&mut out, doc);
+                        } else {
+                            out.push_str(
+                                &serde_json::to_string_pretty(item)
+                                    .unwrap_or_else(|_| item.to_string()),
+                            );
+                            out.push('\n');
+                        }
+                        append_attribution_value(&mut out, item.get("attribution"));
+                    }
+                    "not_found" => {
+                        let msg = obj
+                            .and_then(|o| str_field(o, "message"))
+                            .unwrap_or("Document not found.");
+                        out.push_str(msg);
+                        out.push('\n');
+                    }
+                    "ambiguous" => {
+                        out.push_str(
+                            "Ambiguous lookup — multiple canonical paths match this ID.\n",
+                        );
+                        if let Some(msg) = obj.and_then(|o| str_field(o, "message")) {
+                            let _ = writeln!(out, "Details: {msg}");
+                        }
+                        out.push_str("candidate_paths:\n");
+                        let paths = item.get("candidate_paths").and_then(Value::as_array);
+                        let mut wrote_path = false;
+                        if let Some(arr) = paths {
+                            let mut p_num = 0usize;
+                            for p in arr.iter().filter_map(Value::as_str) {
+                                p_num += 1;
+                                wrote_path = true;
+                                let _ = writeln!(out, "{p_num}. {p}");
+                            }
+                        }
+                        if !wrote_path {
+                            out.push_str("- (none provided by server)\n");
+                        }
+                        out.push_str(
+                            "Next step: Re-fetch with 'path' set to one of the candidate_paths above, or set 'all': true.\n",
+                        );
+                    }
+                    _ => {
+                        let code = obj
+                            .and_then(|o| str_field(o, "code"))
+                            .or_else(|| item.pointer("/error/code").and_then(Value::as_str));
+                        let msg = obj
+                            .and_then(|o| str_field(o, "message"))
+                            .or_else(|| obj.and_then(|o| str_field(o, "error")))
+                            .or_else(|| item.pointer("/error/message").and_then(Value::as_str))
+                            .unwrap_or("Failed to retrieve document.");
+                        if let Some(code) = code.filter(|c| !c.is_empty()) {
+                            let _ = writeln!(out, "Error [{code}]: {msg}");
+                        } else {
+                            let _ = writeln!(out, "Error: {msg}");
+                        }
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            out.push_str("\nNo batch results returned.\n");
+        }
+        None => {
+            out.push('\n');
+            out.push_str(
+                &serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+            );
+        }
+    }
+
+    append_attribution_value(&mut out, value.get("attribution"));
+    out
+}
+
+fn append_attribution_value(out: &mut String, attr: Option<&Value>) {
+    let Some(attr) = attr else {
+        return;
+    };
+    if let Some(s) = attr.as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "\nAttribution: {s}");
+    } else if let Some(obj) = attr.as_object() {
+        let publisher = str_field(obj, "publisher");
+        let license = str_field(obj, "license");
+        let notice = str_field(obj, "notice").or_else(|| str_field(obj, "text"));
+        if publisher.is_some() || license.is_some() || notice.is_some() {
+            out.push_str("\nAttribution: ");
+            let mut wrote = false;
+            if let Some(p) = publisher {
+                let _ = write!(out, "publisher: {p}");
+                wrote = true;
+            }
+            if let Some(l) = license {
+                if wrote {
+                    out.push_str(" — ");
+                }
+                let _ = write!(out, "license: {l}");
+                wrote = true;
+            }
+            if let Some(n) = notice {
+                if wrote {
+                    out.push_str(" — ");
+                }
+                out.push_str(n);
+            }
+            out.push('\n');
+        }
+    }
+}
+
+fn format_canonical_document(out: &mut String, doc: &Value) {
+    let Some(obj) = doc.as_object() else {
+        let _ = writeln!(out, "{doc}");
+        return;
+    };
+
+    let source = str_field(obj, "source");
+    let id = str_field(obj, "id");
+    if let Some(did) = str_field(obj, "doc_id") {
+        let _ = writeln!(out, "doc_id: {did}");
+    } else if let (Some(s), Some(i)) = (source, id) {
+        let _ = writeln!(out, "doc_id: {s}:{i}");
+    }
+    if let Some(title) = str_field(obj, "title") {
+        let _ = writeln!(out, "title: {title}");
+    }
+    if let Some(kind) = str_field(obj, "kind") {
+        let _ = writeln!(out, "kind: {kind}");
+    }
+    if let Some(state) = str_field(obj, "state") {
+        let _ = writeln!(out, "state: {state}");
+    }
+    if let Some(date_start) = str_field(obj, "date_start") {
+        let _ = writeln!(out, "date_start: {date_start}");
+    }
+    if let Some(date_end) = str_field(obj, "date_end") {
+        let _ = writeln!(out, "date_end: {date_end}");
+    }
+    if let Some(publication) = str_field(obj, "publication").or_else(|| str_field(obj, "pub_date"))
+    {
+        let _ = writeln!(out, "publication: {publication}");
+    }
+    if let Some(url) = str_field(obj, "official_url") {
+        let _ = writeln!(out, "official_url: {url}");
+    }
+    if let Some(attr) = str_field(obj, "attribution") {
+        let _ = writeln!(out, "attribution: {attr}");
+    }
+    if let Some(auth) = obj.get("authority").and_then(Value::as_object)
+        && let Some(line) = format_authority_summary(auth)
+    {
+        let _ = writeln!(out, "Authority: {line}");
+    }
+    if let Some(fate) = obj.get("normative_fate").and_then(Value::as_object) {
+        format_normative_fate_section(out, fate);
+    }
+    if let Some(body) = str_field(obj, "body") {
+        out.push_str("\n---\n");
+        out.push_str(body);
+        out.push('\n');
+    }
+}
+
+fn format_graph_response(
+    target: &str,
+    direction: &str,
+    value: &Value,
+    meta: &ResponseMetadata,
+) -> String {
+    let items = value
+        .get("results")
+        .or_else(|| value.get("hits"))
+        .or_else(|| value.get("citations"))
+        .or_else(|| value.get("edges"))
+        .and_then(Value::as_array);
+
+    let count = items.map(|a| a.len()).unwrap_or(0);
+    let total = if direction == "cites" {
+        value.get("total_cited").and_then(Value::as_u64)
+    } else {
+        value.get("total_citing").and_then(Value::as_u64)
+    };
+    let label = if direction == "cites" {
+        "Outgoing citations (cites)"
+    } else {
+        "Incoming citations (cited_by)"
+    };
+
+    let target_not_found = value.get("found").and_then(Value::as_bool) == Some(false);
+    let cap = capped_string_capacity(256usize.saturating_add(count.saturating_mul(256)));
+    let mut out = String::with_capacity(cap);
+    if target_not_found {
+        let _ = writeln!(out, "{label} for {target}: target not found");
+    } else if let Some(tot) = total {
+        let _ = writeln!(out, "{label} for {target} ({count} result(s), {tot} total)");
+    } else {
+        let _ = writeln!(out, "{label} for {target} ({count} result(s))");
+    }
+
+    if let Some(resolved) = value
+        .get("resolved_doc_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != target)
+    {
+        let _ = writeln!(out, "Resolved target: {resolved}");
+    }
+    let sort_by = value
+        .get("sort_by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let date_from = value
+        .get("date_from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let per_source_limit = value
+        .get("per_source_limit")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+    if sort_by.is_some() || date_from.is_some() || per_source_limit.is_some() {
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(sb) = sort_by {
+            meta_parts.push(format!("Sort: {sb}"));
+        }
+        if let Some(df) = date_from {
+            meta_parts.push(format!("date_from: {df}"));
+        }
+        if let Some(psl) = per_source_limit {
+            meta_parts.push(format!("per_source_limit: {psl}"));
+        }
+        let _ = writeln!(out, "{}", meta_parts.join(" | "));
+    }
+
+    append_response_metadata(&mut out, value, meta);
+
+    if let Some(fate) = value.get("normative_fate").and_then(Value::as_object) {
+        out.push('\n');
+        format_normative_fate_section(&mut out, fate);
+    }
+
+    if target_not_found && count == 0 {
+        out.push_str(
+            "\nTarget document or citation was not found in the indexed citation graph. Verify the doc_id or citation using search_law.\n",
+        );
+        return out;
+    }
+
+    match items {
+        Some(list) if !list.is_empty() => {
+            for (idx, item) in list.iter().enumerate() {
+                out.push('\n');
+                format_hit_item(&mut out, idx + 1, item);
+            }
+        }
+        Some(_) => {
+            out.push_str(
+                "\nNo citations found for this document and filter. Try relaxing date/source filters or switching direction.\n",
+            );
+        }
+        None => {
+            out.push('\n');
+            out.push_str(
+                &serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+            );
+        }
+    }
+
+    out
+}
+
+fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata) -> String {
+    let versions = value.get("versions").and_then(Value::as_array);
+    let version_count = versions.map(|v| v.len()).unwrap_or(0);
+    let cap = capped_string_capacity(512usize.saturating_add(version_count.saturating_mul(160)));
+    let mut out = String::with_capacity(cap);
+
+    let status = value
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let in_force = value
+        .get("in_force")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let _ = write!(
+        out,
+        "Temporal validity for {target}: status={status} (in_force={in_force})"
+    );
+    if let Some(ms) = value.get("elapsed_ms").and_then(Value::as_f64) {
+        let _ = write!(out, " — {ms:.1} ms");
+    }
+    out.push('\n');
+
+    append_response_metadata(&mut out, value, meta);
+
+    if let Some(obj) = value.as_object() {
+        if let Some(as_of) = str_field(obj, "as_of_date").or_else(|| str_field(obj, "as_of")) {
+            let _ = writeln!(out, "as_of_date: {as_of}");
+        }
+        if let Some(abrog) = str_field(obj, "abrogated_on") {
+            let _ = writeln!(out, "abrogated_on: {abrog}");
+        }
+        if let Some(sup) = str_field(obj, "superseded_by") {
+            let _ = writeln!(out, "superseded_by: {sup}");
+        }
+        if let Some(qdid) = str_field(obj, "queried_doc_id") {
+            match obj.get("queried_doc_in_force").and_then(Value::as_bool) {
+                Some(qif) => {
+                    let _ = writeln!(out, "queried_doc_id: {qdid} (in_force: {qif})");
+                }
+                None => {
+                    let _ = writeln!(out, "queried_doc_id: {qdid}");
+                }
+            }
+        }
+    }
+
+    if let Some(active) = value.get("active_version").and_then(Value::as_object) {
+        out.push_str("\nActive version:\n");
+        let did = str_field(active, "doc_id").unwrap_or("(unknown)");
+        if let Some(title) = str_field(active, "title") {
+            let _ = writeln!(out, "- {did} — {title}");
+        } else {
+            let _ = writeln!(out, "- {did}");
+        }
+        let vf = str_field(active, "valid_from").unwrap_or("—");
+        let vt = str_field(active, "valid_to").unwrap_or(
+            if active
+                .get("is_open_ended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                "open-ended"
+            } else {
+                "—"
+            },
+        );
+        let _ = write!(out, "  validity: {vf} -> {vt}");
+        if let Some(st) = str_field(active, "state") {
+            let _ = write!(out, " | state: {st}");
+        }
+        out.push('\n');
+        if let Some(url) = str_field(active, "official_url") {
+            let _ = writeln!(out, "  official_url: {url}");
+        }
+        if let Some(attr) = str_field(active, "attribution") {
+            let _ = writeln!(out, "  attribution: {attr}");
+        }
+    }
+
+    if let Some(list) = versions {
+        if list.is_empty() {
+            out.push_str("\nVersion timeline: no matching versions found.\n");
+        } else {
+            const MAX_TIMELINE_ENTRIES: usize = 15;
+            let _ = writeln!(out, "\nVersion timeline ({} version(s)):", list.len());
+            for (idx, item) in list.iter().take(MAX_TIMELINE_ENTRIES).enumerate() {
+                if let Some(vobj) = item.as_object() {
+                    let did = str_field(vobj, "doc_id").unwrap_or("(unknown)");
+                    let vst = str_field(vobj, "status").unwrap_or("unknown");
+                    let vf = str_field(vobj, "valid_from").unwrap_or("—");
+                    let vt = str_field(vobj, "valid_to").unwrap_or(
+                        if vobj
+                            .get("is_open_ended")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                        {
+                            "open-ended"
+                        } else {
+                            "—"
+                        },
+                    );
+                    let active_marker = if vobj
+                        .get("is_in_force_as_of")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        " [ACTIVE]"
+                    } else {
+                        ""
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{}. {did} | {vf} -> {vt} | status: {vst}{active_marker}",
+                        idx + 1
+                    );
+                }
+            }
+            if list.len() > MAX_TIMELINE_ENTRIES {
+                let remaining = list.len() - MAX_TIMELINE_ENTRIES;
+                let _ = writeln!(
+                    out,
+                    "... and {remaining} more version(s) in structuredContent."
+                );
+            }
+        }
+    }
+
+    if let Some(fate) = value.get("normative_fate").and_then(Value::as_object) {
+        out.push('\n');
+        format_normative_fate_section(&mut out, fate);
+    }
+
+    out
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct QpcDispositifView {
+    decision_number: Option<String>,
+    overall_outcome: Option<String>,
+    has_deferred_abrogation: Option<bool>,
+    deferred_abrogation_date: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AuthoritySummaryView {
+    jurisdiction_level: Option<String>,
+    formation: Option<String>,
+    publication_tier: Option<String>,
+    solution: Option<String>,
+    is_plenary_court: Option<bool>,
+    is_published_landmark: Option<bool>,
+    qpc_dispositif: Option<QpcDispositifView>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AppellateReviewEntryView {
+    doc_id: Option<String>,
+    source: Option<String>,
+    title: Option<String>,
+    decision_date: Option<String>,
+    formation: Option<String>,
+    publication_tier: Option<String>,
+    outcome: Option<String>,
+    outcome_source: Option<String>,
+    raw_solution: Option<String>,
+    match_method: Option<String>,
+    is_plenary_court: Option<bool>,
+    is_published_landmark: Option<bool>,
+    alternate_doc_ids: Option<Vec<String>>,
+    official_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct HigherCourtCitationView {
+    doc_id: Option<String>,
+    source: Option<String>,
+    title: Option<String>,
+    decision_date: Option<String>,
+    formation: Option<String>,
+    publication_tier: Option<String>,
+    raw_solution: Option<String>,
+    official_url: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct AppellateReviewSummaryView {
+    status: Option<String>,
+    total_higher_court_citers: Option<u64>,
+    reviews: Option<Vec<AppellateReviewEntryView>>,
+    higher_court_citations: Option<Vec<HigherCourtCitationView>>,
+}
+
+#[inline]
+fn clean_opt_str(val: Option<&str>) -> Option<&str> {
+    val.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn format_authority_summary(auth: &serde_json::Map<String, Value>) -> Option<String> {
+    let view: AuthoritySummaryView = serde_json::from_value(Value::Object(auth.clone())).ok()?;
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(level) = clean_opt_str(view.jurisdiction_level.as_deref()) {
+        parts.push(level.to_string());
+    }
+    if let Some(formation) = clean_opt_str(view.formation.as_deref()) {
+        parts.push(format!("formation: {formation}"));
+    }
+    if let Some(tier) = clean_opt_str(view.publication_tier.as_deref()) {
+        parts.push(format!("tier: {tier}"));
+    }
+    if let Some(sol) = clean_opt_str(view.solution.as_deref()) {
+        parts.push(format!("solution: {sol}"));
+    }
+    let mut flags: Vec<&'static str> = Vec::new();
+    if view.is_plenary_court.unwrap_or(false) {
+        flags.push("plenary");
+    }
+    if view.is_published_landmark.unwrap_or(false) {
+        flags.push("landmark");
+    }
+    if !flags.is_empty() {
+        parts.push(format!("[{}]", flags.join(", ")));
+    }
+    if let Some(ref qpc) = view.qpc_dispositif {
+        let dec = clean_opt_str(qpc.decision_number.as_deref()).unwrap_or("QPC");
+        let qpc_label = format_qpc_label(dec);
+        let outcome = clean_opt_str(qpc.overall_outcome.as_deref()).unwrap_or("unknown");
+        if qpc.has_deferred_abrogation.unwrap_or(false) {
+            if let Some(d_date) = clean_opt_str(qpc.deferred_abrogation_date.as_deref()) {
+                parts.push(format!(
+                    "{qpc_label}: {outcome} (deferred abrogation: {d_date})"
+                ));
+            } else {
+                parts.push(format!("{qpc_label}: {outcome} (deferred abrogation)"));
+            }
+        } else {
+            parts.push(format!("{qpc_label}: {outcome}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
+}
+
+fn format_appellate_review_section(out: &mut String, app: &serde_json::Map<String, Value>) {
+    let Ok(view) = serde_json::from_value::<AppellateReviewSummaryView>(Value::Object(app.clone()))
+    else {
+        return;
+    };
+    let status = clean_opt_str(view.status.as_deref()).unwrap_or("unknown");
+    let total_higher = view.total_higher_court_citers.unwrap_or(0);
+    let reviews = view.reviews.unwrap_or_default();
+    let higher_citations = view.higher_court_citations.unwrap_or_default();
+
+    if status == "no_recorded_review" {
+        let _ = writeln!(
+            out,
+            "  Appellate Review: no recorded appellate review in indexed corpus (does not imply upheld or final) | higher-court citers: {total_higher}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  Appellate Review: status={status} | verified reviews: {} | higher-court citers: {total_higher}",
+            reviews.len()
+        );
+    }
+
+    for entry in reviews.iter().take(10) {
+        let did = clean_opt_str(entry.doc_id.as_deref()).unwrap_or("(unknown)");
+        let outcome = clean_opt_str(entry.outcome.as_deref()).unwrap_or("unknown");
+        let match_method = clean_opt_str(entry.match_method.as_deref()).unwrap_or("unknown");
+        let mut meta_parts: Vec<&str> = Vec::new();
+        if let Some(src) = clean_opt_str(entry.source.as_deref()) {
+            meta_parts.push(src);
+        }
+        if let Some(d) = clean_opt_str(entry.decision_date.as_deref()) {
+            meta_parts.push(d);
+        }
+        if let Some(f) = clean_opt_str(entry.formation.as_deref()) {
+            meta_parts.push(f);
+        }
+        let _ = write!(out, "  - Verified appellate review: {did}");
+        if !meta_parts.is_empty() {
+            let _ = write!(out, " ({})", meta_parts.join(", "));
+        }
+        let _ = write!(out, ": outcome={outcome}");
+        if let Some(raw) = clean_opt_str(entry.raw_solution.as_deref()) {
+            let _ = write!(out, " (raw: {raw})");
+        }
+        // "solution_label", "dispositif" (read from the decision's operative
+        // part) or "unknown"; older gateways omit it.
+        if let Some(src) = clean_opt_str(entry.outcome_source.as_deref()) {
+            let _ = write!(out, " [source: {src}]");
+        }
+        let _ = write!(out, " [match: {match_method}]");
+        let mut flags: Vec<&'static str> = Vec::new();
+        if entry.is_plenary_court.unwrap_or(false) {
+            flags.push("plenary");
+        }
+        if entry.is_published_landmark.unwrap_or(false) {
+            flags.push("landmark");
+        }
+        if !flags.is_empty() {
+            let _ = write!(out, " [{}]", flags.join(", "));
+        }
+        if let Some(ref alts) = entry.alternate_doc_ids {
+            let clean_alts: Vec<&str> = alts
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !clean_alts.is_empty() {
+                let _ = write!(out, " (mirrors: {})", clean_alts.join(", "));
+            }
+        }
+        if let Some(title) = clean_opt_str(entry.title.as_deref()) {
+            let _ = write!(out, " — {title}");
+        }
+        out.push('\n');
+    }
+
+    for cite in higher_citations.iter().take(5) {
+        let did = clean_opt_str(cite.doc_id.as_deref()).unwrap_or("(unknown)");
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(src) = clean_opt_str(cite.source.as_deref()) {
+            meta_parts.push(src.to_string());
+        }
+        if let Some(d) = clean_opt_str(cite.decision_date.as_deref()) {
+            meta_parts.push(d.to_string());
+        }
+        if let Some(f) = clean_opt_str(cite.formation.as_deref()) {
+            meta_parts.push(f.to_string());
+        }
+        if let Some(raw) = clean_opt_str(cite.raw_solution.as_deref()) {
+            meta_parts.push(format!("citer solution: {raw}"));
+        }
+        let _ = write!(
+            out,
+            "  - Higher-court citation (untyped mention, not verified as appellate review): {did}"
+        );
+        if !meta_parts.is_empty() {
+            let _ = write!(out, " ({})", meta_parts.join(", "));
+        }
+        if let Some(title) = clean_opt_str(cite.title.as_deref()) {
+            let _ = write!(out, " — {title}");
+        }
+        out.push('\n');
+    }
+}
+
+fn format_qpc_label(raw: &str) -> std::borrow::Cow<'_, str> {
+    if raw.to_ascii_uppercase().contains("QPC") {
+        std::borrow::Cow::Borrowed(raw)
+    } else {
+        std::borrow::Cow::Owned(format!("QPC {raw}"))
+    }
+}
+
+fn format_valid_to(valid_to: Option<&str>, is_open_ended: Option<bool>) -> &str {
+    valid_to.unwrap_or(if is_open_ended.unwrap_or(false) {
+        "open-ended"
+    } else {
+        "—"
+    })
+}
+
+fn format_normative_fate_section(out: &mut String, fate: &serde_json::Map<String, Value>) {
+    let status = str_field(fate, "status").unwrap_or("unknown");
+    let sup_obj = fate
+        .get("supreme_court_citations")
+        .and_then(Value::as_object);
+    let total_constit = sup_obj
+        .and_then(|s| s.get("total_constit"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_supreme = sup_obj
+        .and_then(|s| s.get("total_supreme"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let _ = writeln!(
+        out,
+        "Normative Fate: status={status} | CONSTIT: {total_constit} | supreme: {total_supreme}"
+    );
+
+    if let Some(reviews) = fate.get("constitutional_review").and_then(Value::as_array) {
+        for entry in reviews.iter().take(5) {
+            let Some(robj) = entry.as_object() else {
+                continue;
+            };
+            let label = str_field(robj, "decision_number")
+                .or_else(|| str_field(robj, "doc_id"))
+                .unwrap_or("CONSTIT");
+            let qpc_label = format_qpc_label(label);
+            let outcome = str_field(robj, "outcome").unwrap_or("cited_only");
+            let conf = str_field(robj, "binding_confidence").unwrap_or("cited_only");
+            let _ = write!(out, "  - {qpc_label}");
+            if let Some(d) = str_field(robj, "decision_date") {
+                let _ = write!(out, " ({d})");
+            }
+            let _ = write!(out, ": {outcome} [{conf}]");
+            if robj
+                .get("abrogation_deferred")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                out.push_str(", deferred abrogation");
+            }
+            if robj
+                .get("predates_target_version")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                out.push_str(", predates current version");
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(highlights) = sup_obj
+        .and_then(|s| s.get("recent_highlights"))
+        .and_then(Value::as_array)
+    {
+        for h in highlights.iter().take(3) {
+            let Some(hobj) = h.as_object() else {
+                continue;
+            };
+            let did = str_field(hobj, "doc_id").unwrap_or("(unknown)");
+            let src = str_field(hobj, "source").unwrap_or("");
+            let tier = str_field(hobj, "publication_tier").unwrap_or("unknown");
+            let mut meta_parts: Vec<&str> = Vec::new();
+            if !src.is_empty() {
+                meta_parts.push(src);
+            }
+            if let Some(d) = str_field(hobj, "decision_date") {
+                meta_parts.push(d);
+            }
+            meta_parts.push(tier);
+            if let Some(f) = str_field(hobj, "formation") {
+                meta_parts.push(f);
+            }
+            if let Some(sol) = str_field(hobj, "solution") {
+                meta_parts.push(sol);
+            }
+            let _ = write!(out, "  - Supreme highlight: {did} ({})", meta_parts.join(", "));
+            if let Some(title) = str_field(hobj, "title") {
+                let _ = write!(out, " — {title}");
+            }
+            out.push('\n');
+        }
+    }
+
+    if let Some(app) = fate.get("appellate_review").and_then(Value::as_object) {
+        format_appellate_review_section(out, app);
+    }
+
+    if let Some(note) = str_field(fate, "coverage_note") {
+        let _ = writeln!(out, "  note: {note}");
+    }
+}
+
+fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
+    let results = value.get("results").and_then(Value::as_array);
+    let count = results.map(|r| r.len()).unwrap_or(0);
+    let cap = capped_string_capacity(512usize.saturating_add(count.saturating_mul(256)));
+    let mut out = String::with_capacity(cap);
+
+    let summary = value.get("summary").and_then(Value::as_object);
+    let total = summary
+        .and_then(|s| s.get("total"))
+        .and_then(Value::as_u64)
+        .unwrap_or(count as u64);
+
+    let _ = write!(out, "Citation verification report ({total} citation(s))");
+    if let Some(ms) = value.get("elapsed_ms").and_then(Value::as_f64) {
+        let _ = write!(out, " — {ms:.1} ms");
+    }
+    out.push('\n');
+
+    append_response_metadata(&mut out, value, meta);
+
+    if let Some(obj) = value.as_object()
+        && let Some(as_of) = str_field(obj, "as_of_date").or_else(|| str_field(obj, "as_of"))
+    {
+        let _ = writeln!(out, "as_of_date: {as_of}");
+    }
+
+    if let Some(sum) = summary {
+        if total == 0 {
+            out.push_str(
+                "Verdict: NO CITATIONS FOUND (0 citations extracted; nothing verified)\n",
+            );
+        } else if let Some(clean) = sum.get("clean").and_then(Value::as_bool) {
+            if clean {
+                out.push_str("Verdict: CLEAN (all citations valid and in force)\n");
+            } else {
+                let valid = sum
+                    .get("valid_in_force")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let flagged = total.saturating_sub(valid);
+                let _ = writeln!(out, "Verdict: FLAGGED ({flagged} issue(s) detected)");
+            }
+        }
+        let mut wrote = false;
+        for key in [
+            "valid_in_force",
+            "abrogated",
+            "superseded",
+            "not_yet_in_force",
+            "wrong_code",
+            "not_found",
+            "ambiguous",
+        ] {
+            if let Some(n) = sum.get(key).and_then(Value::as_u64)
+                && (n > 0 || key == "valid_in_force")
+            {
+                if !wrote {
+                    out.push_str("Summary: ");
+                    wrote = true;
+                } else {
+                    out.push_str(" | ");
+                }
+                let _ = write!(out, "{key}={n}");
+            }
+        }
+        if wrote {
+            out.push('\n');
+        }
+    }
+
+    match results {
+        Some(items) if !items.is_empty() => {
+            for (idx, item) in items.iter().enumerate() {
+                out.push('\n');
+                let Some(obj) = item.as_object() else {
+                    let _ = writeln!(out, "{}. {item}", idx + 1);
+                    continue;
+                };
+                let citation = str_field(obj, "citation")
+                    .or_else(|| str_field(obj, "input"))
+                    .or_else(|| str_field(obj, "doc_id"))
+                    .unwrap_or("(unknown citation)");
+                let status = str_field(obj, "status").unwrap_or("unknown");
+                let _ = writeln!(out, "{}. [{status}] {citation}", idx + 1);
+
+                let active = obj.get("active_version").and_then(Value::as_object);
+                let doc_id = str_field(obj, "doc_id")
+                    .or_else(|| active.and_then(|a| str_field(a, "doc_id")));
+                let title = str_field(obj, "title")
+                    .or_else(|| active.and_then(|a| str_field(a, "title")));
+                let state = str_field(obj, "state")
+                    .or_else(|| active.and_then(|a| str_field(a, "state")));
+                let valid_from = str_field(obj, "valid_from")
+                    .or_else(|| active.and_then(|a| str_field(a, "valid_from")))
+                    .or_else(|| str_field(obj, "date_start"));
+                let valid_to = str_field(obj, "valid_to")
+                    .or_else(|| active.and_then(|a| str_field(a, "valid_to")))
+                    .or_else(|| str_field(obj, "date_end"));
+
+                let mut wrote_meta = false;
+                let mut write_sep = |out: &mut String| {
+                    if !wrote_meta {
+                        out.push_str("   ");
+                        wrote_meta = true;
+                    } else {
+                        out.push_str(" | ");
+                    }
+                };
+                if let Some(did) = doc_id {
+                    write_sep(&mut out);
+                    let _ = write!(out, "doc_id: {did}");
+                }
+                if let Some(t) = title {
+                    write_sep(&mut out);
+                    let _ = write!(out, "title: {t}");
+                }
+                if let Some(st) = state {
+                    write_sep(&mut out);
+                    let _ = write!(out, "state: {st}");
+                }
+                if valid_from.is_some() || valid_to.is_some() {
+                    write_sep(&mut out);
+                    let vf = valid_from.unwrap_or("—");
+                    let is_open_ended = obj
+                        .get("is_open_ended")
+                        .and_then(Value::as_bool)
+                        .or_else(|| {
+                            active.and_then(|a| a.get("is_open_ended").and_then(Value::as_bool))
+                        });
+                    let vt = format_valid_to(valid_to, is_open_ended);
+                    let _ = write!(out, "validity: {vf} -> {vt}");
+                }
+                if wrote_meta {
+                    out.push('\n');
+                }
+
+                if let Some(url) = str_field(obj, "official_url")
+                    .or_else(|| active.and_then(|a| str_field(a, "official_url")))
+                {
+                    let _ = writeln!(out, "   official_url: {url}");
+                }
+                if let Some(abrog) = str_field(obj, "abrogated_on") {
+                    let _ = writeln!(out, "   abrogated_on: {abrog}");
+                }
+                if let Some(sup) = str_field(obj, "superseded_by") {
+                    let _ = writeln!(out, "   superseded_by: {sup}");
+                }
+                if let Some(reason) = str_field(obj, "reason") {
+                    let _ = writeln!(out, "   reason: {reason}");
+                }
+                if let Some(sugg) = str_field(obj, "suggested_citation") {
+                    let _ = writeln!(out, "   suggested_citation: {sugg}");
+                }
+            }
+        }
+        Some(_) => {
+            out.push_str(
+                "\nNo citations extracted. Pass explicit citations via the 'citations' array if needed.\n",
+            );
+        }
+        None => {
+            out.push('\n');
+            out.push_str(
+                &serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+            );
+        }
+    }
+
+    out
+}
+
+fn format_diff_version_header(out: &mut String, label: &str, ver: Option<&Value>) {
+    let Some(obj) = ver.and_then(Value::as_object) else {
+        return;
+    };
+    let doc_id = str_field(obj, "doc_id").unwrap_or("(unknown)");
+    let _ = write!(out, "{label}: {doc_id}");
+    if let Some(title) = str_field(obj, "title") {
+        out.push_str(" — ");
+        out.push_str(title);
+    }
+    out.push('\n');
+
+    let mut wrote_meta = false;
+    let mut write_sep = |out: &mut String| {
+        if !wrote_meta {
+            out.push_str("  ");
+            wrote_meta = true;
+        } else {
+            out.push_str(" | ");
+        }
+    };
+    if let Some(as_of) = str_field(obj, "as_of_date").or_else(|| str_field(obj, "date")) {
+        write_sep(out);
+        let _ = write!(out, "as_of: {as_of}");
+    }
+    if let Some(st) = str_field(obj, "state") {
+        write_sep(out);
+        let _ = write!(out, "state: {st}");
+    }
+    let vf = str_field(obj, "valid_from").or_else(|| str_field(obj, "date_start"));
+    let vt = str_field(obj, "valid_to").or_else(|| str_field(obj, "date_end"));
+    if vf.is_some() || vt.is_some() {
+        write_sep(out);
+        let is_open_ended = obj.get("is_open_ended").and_then(Value::as_bool);
+        let _ = write!(
+            out,
+            "validity: {} -> {}",
+            vf.unwrap_or("—"),
+            format_valid_to(vt, is_open_ended)
+        );
+    }
+    if wrote_meta {
+        out.push('\n');
+    }
+    if let Some(url) = str_field(obj, "official_url") {
+        let _ = writeln!(out, "  official_url: {url}");
+    }
+}
+
+fn format_diff_response(value: &Value, meta: &ResponseMetadata) -> String {
+    let md_len = value
+        .get("unified_markdown")
+        .and_then(Value::as_str)
+        .map(str::len)
+        .unwrap_or(0);
+    let mut out = String::with_capacity(capped_string_capacity(512usize.saturating_add(md_len)));
+
+    let from_id = value.pointer("/from/doc_id").and_then(Value::as_str);
+    let to_id = value.pointer("/to/doc_id").and_then(Value::as_str);
+    match (from_id, to_id) {
+        (Some(a), Some(b)) => {
+            let _ = write!(out, "Version diff: {a} -> {b}");
+        }
+        _ => {
+            out.push_str("Version diff");
+        }
+    }
+    if let Some(ms) = value.get("elapsed_ms").and_then(Value::as_f64) {
+        let _ = write!(out, " — {ms:.1} ms");
+    }
+    out.push('\n');
+
+    append_response_metadata(&mut out, value, meta);
+
+    format_diff_version_header(&mut out, "From", value.get("from"));
+    format_diff_version_header(&mut out, "To", value.get("to"));
+
+    let identical = value.get("identical").and_then(Value::as_bool);
+    if let Some(is_same) = identical {
+        let _ = writeln!(
+            out,
+            "Status: {}",
+            if is_same { "identical" } else { "changed" }
+        );
+    }
+
+    if let Some(stats) = value.get("stats").and_then(Value::as_object) {
+        let before = stats.get("words_before").and_then(Value::as_u64);
+        let after = stats.get("words_after").and_then(Value::as_u64);
+        let added = stats.get("words_added").and_then(Value::as_u64);
+        let deleted = stats.get("words_deleted").and_then(Value::as_u64);
+        let ratio = stats.get("changed_ratio").and_then(Value::as_f64);
+        if let (Some(b), Some(a), Some(add), Some(del)) = (before, after, added, deleted) {
+            if let Some(r) = ratio {
+                let _ = writeln!(
+                    out,
+                    "Word changes: {b} -> {a} (+{add} / -{del}, {:.1}% changed)",
+                    r * 100.0
+                );
+            } else {
+                let _ = writeln!(out, "Word changes: {b} -> {a} (+{add} / -{del})");
+            }
+        }
+    }
+
+    if let Some(md) = value
+        .get("unified_markdown")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("\nRedline:\n");
+        out.push_str(md);
+        out.push('\n');
+    } else if identical == Some(true) {
+        out.push_str("\nNo textual differences between the two versions.\n");
+    }
+
+    out
+}
+
+fn format_sources_response(value: &Value, meta: &ResponseMetadata) -> String {
+    let sources = value
+        .get("sources")
+        .and_then(Value::as_array)
+        .or_else(|| value.as_array());
+
+    let cap = capped_string_capacity(
+        256usize.saturating_add(
+            sources
+                .map(|l| l.len().saturating_mul(256))
+                .unwrap_or(256),
+        ),
+    );
+    let mut out = String::with_capacity(cap);
+    match sources {
+        Some(list) => {
+            let _ = writeln!(
+                out,
+                "Available Dacrel legal sources ({} dataset(s)):",
+                list.len()
+            );
+            append_response_metadata(&mut out, value, meta);
+            if let Some(total) = value
+                .get("docs_total")
+                .or_else(|| value.pointer("/index/docs_total"))
+                .and_then(Value::as_u64)
+            {
+                if let Some(live) = value.pointer("/index/live_docs").and_then(Value::as_u64) {
+                    let _ = writeln!(out, "Indexed documents: {live} live / {total} total");
+                } else {
+                    let _ = writeln!(out, "Total indexed documents: {total}");
+                }
+            }
+            for item in list {
+                if let Some(obj) = item.as_object() {
+                    let code = str_field(obj, "code")
+                        .or_else(|| str_field(obj, "id"))
+                        .or_else(|| str_field(obj, "source"))
+                        .unwrap_or("UNKNOWN");
+                    let title = str_field(obj, "name").or_else(|| str_field(obj, "title"));
+                    let desc = str_field(obj, "description");
+                    let publisher = str_field(obj, "publisher");
+                    let license = str_field(obj, "license");
+                    let attribution = str_field(obj, "attribution");
+                    let official_url = str_field(obj, "official_url");
+                    let update_cadence = str_field(obj, "update_cadence");
+                    let doc_id_example = str_field(obj, "doc_id_example");
+                    let doc_count = obj
+                        .get("doc_count")
+                        .or_else(|| obj.get("documents"))
+                        .or_else(|| obj.get("count"))
+                        .and_then(Value::as_u64);
+
+                    let _ = write!(out, "\n- {code}");
+                    if let Some(t) = title {
+                        out.push_str(" — ");
+                        out.push_str(t);
+                    }
+                    if let Some(c) = doc_count {
+                        let _ = write!(out, " ({c} docs)");
+                    }
+                    out.push('\n');
+                    if let Some(d) = desc {
+                        let _ = writeln!(out, "  description: {d}");
+                    }
+                    if let Some(url) = official_url {
+                        let _ = writeln!(out, "  official_url: {url}");
+                    }
+                    if let Some(cadence) = update_cadence {
+                        let _ = writeln!(out, "  update_cadence: {cadence}");
+                    }
+                    if let Some(example) = doc_id_example {
+                        let _ = writeln!(out, "  doc_id_example: {example}");
+                    }
+                    if publisher.is_some() || license.is_some() || attribution.is_some() {
+                        out.push_str("  attribution: ");
+                        let mut wrote = false;
+                        if let Some(p) = publisher {
+                            let _ = write!(out, "publisher: {p}");
+                            wrote = true;
+                        }
+                        if let Some(l) = license {
+                            if wrote {
+                                out.push_str(" | ");
+                            }
+                            let _ = write!(out, "license: {l}");
+                            wrote = true;
+                        }
+                        if let Some(a) = attribution {
+                            if wrote {
+                                out.push_str(" | ");
+                            }
+                            out.push_str(a);
+                        }
+                        out.push('\n');
+                    }
+                } else if let Some(code) = item.as_str() {
+                    let _ = writeln!(out, "- {code}");
+                }
+            }
+        }
+        None => {
+            out.push_str(
+                &serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+            );
+        }
+    }
+    out
+}
+
+fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("Dacrel account balance:\n");
+    append_response_metadata(&mut out, value, meta);
+
+    let Some(obj) = value.as_object() else {
+        out.push_str(&serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
+        return out;
+    };
+
+    if let Some(balance) = obj
+        .get("balance_micro")
+        .and_then(Value::as_i64)
+        .or(meta.balance_micro)
+    {
+        if let Some(currency) = str_field(obj, "currency") {
+            let _ = writeln!(
+                out,
+                "Balance: {balance} micro-credits (currency: {currency})"
+            );
+        } else {
+            let _ = writeln!(out, "Balance: {balance} micro-credits");
+        }
+    }
+
+    append_sorted_object_section(&mut out, obj, "pricing", "Pricing (micro-credits)");
+    append_sorted_object_section(&mut out, obj, "usage_30d", "Usage (30d)");
+
+    out
+}
+
+fn append_sorted_object_section(
+    out: &mut String,
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    heading: &str,
+) {
+    if let Some(section) = obj.get(field).and_then(Value::as_object)
+        && !section.is_empty()
+    {
+        let _ = writeln!(out, "\n{heading}:");
+        let mut keys: Vec<&String> = section.keys().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(val) = section.get(key) {
+                let _ = writeln!(out, "- {key}: {val}");
+            }
+        }
+    }
+}
+
+fn append_response_metadata(_out: &mut String, _value: &Value, _meta: &ResponseMetadata) {
+    // Per-call billing, rate-limit, and request-id telemetry stay in structuredContent
+    // (and error responses) to keep agent text output lean and high-signal.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatter_initial_capacity_is_strictly_capped_and_saturates() {
+        assert_eq!(capped_string_capacity(0), 0);
+        assert_eq!(capped_string_capacity(4096), 4096);
+        assert_eq!(
+            capped_string_capacity(MAX_FORMAT_INITIAL_CAPACITY),
+            MAX_FORMAT_INITIAL_CAPACITY
+        );
+        assert_eq!(
+            capped_string_capacity(usize::MAX),
+            MAX_FORMAT_INITIAL_CAPACITY
+        );
+        // Simulate an upstream array with 50,000 tiny items that would previously
+        // pre-allocate 50_000 * 320 = 16 MiB (or >1 GiB at 4M items).
+        let tiny_items = vec![Value::Null; 50_000];
+        let payload = json!({ "results": tiny_items });
+        let formatted = format_search_response("test", &payload, &ResponseMetadata::default());
+        assert!(formatted.contains("50000 hits"));
+        assert!(
+            formatted.capacity() < 4 * 1024 * 1024,
+            "formatter must not over-allocate huge capacity for tiny items, got {}",
+            formatted.capacity()
+        );
+    }
+
+    #[test]
+    fn format_in_force_and_upgraded_graph_render_all_fields() {
+        let in_force_payload = json!({
+            "request_id": "req_if_1",
+            "elapsed_ms": 1.8,
+            "status": "superseded",
+            "in_force": false,
+            "as_of_date": "2024-09-01",
+            "superseded_by": "LEGI:LEGIARTI000036829828",
+            "queried_doc_id": "LEGI:LEGIARTI000032040787",
+            "queried_doc_in_force": false,
+            "active_version": {
+                "doc_id": "LEGI:LEGIARTI000036829828",
+                "title": "Code civil — Article 1112-1",
+                "valid_from": "2018-10-01",
+                "is_open_ended": true,
+                "state": "VIGUEUR",
+                "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000036829828"
+            },
+            "versions": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000032040787",
+                    "valid_from": "2016-10-01",
+                    "valid_to": "2018-10-01",
+                    "is_open_ended": false,
+                    "is_in_force_as_of": false,
+                    "status": "superseded"
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI000036829828",
+                    "valid_from": "2018-10-01",
+                    "is_open_ended": true,
+                    "is_in_force_as_of": true,
+                    "status": "in_force"
+                }
+            ]
+        });
+        let text = format_in_force_response(
+            "LEGI:LEGIARTI000032040787",
+            &in_force_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(text.contains("status=superseded (in_force=false)"));
+        assert!(text.contains("superseded_by: LEGI:LEGIARTI000036829828"));
+        assert!(text.contains("queried_doc_id: LEGI:LEGIARTI000032040787 (in_force: false)"));
+        assert!(text.contains("Active version:"));
+        assert!(text.contains("2018-10-01 -> open-ended | state: VIGUEUR"));
+        assert!(text.contains("Version timeline (2 version(s)):"));
+        assert!(text.contains("[ACTIVE]"));
+
+        let graph_payload = json!({
+            "request_id": "req_gr_1",
+            "elapsed_ms": 3.2,
+            "resolved_doc_id": "LEGI:LEGIARTI000032041571",
+            "sort_by": "recent",
+            "date_from": "2020-01-01",
+            "total_citing": 42,
+            "results": [
+                {
+                    "doc_id": "CASS:JURITEXT000043123456",
+                    "source": "CASS",
+                    "id": "JURITEXT000043123456",
+                    "title": "Cour de cassation, 2e civ., 14 avril 2021",
+                    "state": "VIGUEUR",
+                    "pub_date": "2021-04-14",
+                    "in_degree": 19,
+                    "authority_tier": 2,
+                    "is_published_landmark": true,
+                    "is_plenary_court": true
+                }
+            ]
+        });
+        let gtext = format_graph_response(
+            "art. 1240 C. civ.",
+            "cited_by",
+            &graph_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(gtext.contains("Incoming citations (cited_by) for art. 1240 C. civ. (1 result(s), 42 total)"));
+        assert!(gtext.contains("Resolved target: LEGI:LEGIARTI000032041571"));
+        assert!(gtext.contains("Sort: recent | date_from: 2020-01-01"));
+        assert!(!gtext.contains("in_degree:"), "raw graph internals belong in structuredContent");
+        assert!(gtext.contains("landmark"));
+        assert!(gtext.contains("plenary"));
+    }
+
+    #[test]
+    fn format_search_renders_snippets_highlights_and_handles_legacy_hits() {
+        let modern = json!({
+            "request_id": "req_snip_1",
+            "elapsed_ms": 8.4,
+            "results": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "source": "LEGI",
+                    "id": "LEGIARTI000032041571",
+                    "score": 19.5,
+                    "title": "Code civil — Article 1240",
+                    "kind": "ARTICLE",
+                    "state": "VIGUEUR",
+                    "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571",
+                    "snippet": "Tout fait quelconque de l'homme, qui cause à autrui un dommage…",
+                    "highlights": ["faute", "réparer le dommage"]
+                },
+                {
+                    "doc_id": "CASS:JURITEXT000011111111",
+                    "source": "CASS",
+                    "id": "JURITEXT000011111111",
+                    "score": 12.1
+                }
+            ]
+        });
+        let text = format_search_response("faute dommage", &modern, &ResponseMetadata::default());
+        assert!(text.contains("LEGI:LEGIARTI000032041571 — Code civil — Article 1240"));
+        assert!(text.contains("state: VIGUEUR"));
+        assert!(text.contains("snippet: Tout fait quelconque de l'homme"));
+        assert!(text.contains("highlights: faute | réparer le dommage"));
+        assert!(text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"));
+        assert!(text.contains("2. CASS:JURITEXT000011111111"));
+    }
+
+    #[test]
+    fn format_verify_and_diff_render_complete_reports() {
+        let verify_payload = json!({
+            "request_id": "req_ver_1",
+            "elapsed_ms": 11.3,
+            "as_of_date": "2026-01-15",
+            "summary": {
+                "total": 3,
+                "valid_in_force": 1,
+                "abrogated": 1,
+                "superseded": 0,
+                "not_yet_in_force": 0,
+                "wrong_code": 1,
+                "not_found": 0,
+                "ambiguous": 0,
+                "clean": false
+            },
+            "results": [
+                {
+                    "citation": "art. 1240 C. civ.",
+                    "status": "valid_in_force",
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "title": "Code civil — Article 1240",
+                    "state": "VIGUEUR",
+                    "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"
+                },
+                {
+                    "citation": "art. 1382 C. civ.",
+                    "status": "abrogated",
+                    "abrogated_on": "2016-10-01",
+                    "superseded_by": "LEGI:LEGIARTI000032041571",
+                    "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000006438819"
+                },
+                {
+                    "citation": "article L. 1235-3 du code civil",
+                    "status": "wrong_code",
+                    "reason": "Article L. 1235-3 belongs to Code du travail, not Code civil.",
+                    "suggested_citation": "article L. 1235-3 du code du travail"
+                }
+            ]
+        });
+        let vtext = format_verify_response(&verify_payload, &ResponseMetadata::default());
+        assert!(vtext.contains("Citation verification report (3 citation(s))"));
+        assert!(vtext.contains("Verdict: FLAGGED (2 issue(s) detected)"));
+        assert!(vtext.contains("valid_in_force=1"));
+        assert!(vtext.contains("abrogated=1"));
+        assert!(vtext.contains("wrong_code=1"));
+        assert!(vtext.contains("[abrogated] art. 1382 C. civ."));
+        assert!(vtext.contains("abrogated_on: 2016-10-01"));
+        assert!(vtext.contains("superseded_by: LEGI:LEGIARTI000032041571"));
+        assert!(vtext.contains("[wrong_code] article L. 1235-3 du code civil"));
+        assert!(vtext.contains("suggested_citation: article L. 1235-3 du code du travail"));
+
+        let diff_payload = json!({
+            "request_id": "req_diff_1",
+            "elapsed_ms": 9.1,
+            "from": {
+                "doc_id": "LEGI:LEGIARTI000032040787",
+                "title": "Code civil — Article 1112-1",
+                "state": "MODIFIE",
+                "valid_from": "2016-10-01",
+                "valid_to": "2018-10-01",
+                "as_of_date": "2017-01-01",
+                "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032040787"
+            },
+            "to": {
+                "doc_id": "LEGI:LEGIARTI000036829828",
+                "title": "Code civil — Article 1112-1",
+                "state": "VIGUEUR",
+                "valid_from": "2018-10-01",
+                "as_of_date": "2025-01-15",
+                "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000036829828"
+            },
+            "identical": false,
+            "stats": {
+                "words_before": 120,
+                "words_after": 126,
+                "words_added": 10,
+                "words_deleted": 4,
+                "changed_ratio": 0.1167
+            },
+            "unified_markdown": "Celle des parties qui connaît une information ~~déterminante~~ **dont l'importance est déterminante** doit l'en informer."
+        });
+        let dtext = format_diff_response(&diff_payload, &ResponseMetadata::default());
+        assert!(dtext.contains("Version diff: LEGI:LEGIARTI000032040787 -> LEGI:LEGIARTI000036829828"));
+        assert!(dtext.contains("From: LEGI:LEGIARTI000032040787 — Code civil — Article 1112-1"));
+        assert!(dtext.contains("To: LEGI:LEGIARTI000036829828 — Code civil — Article 1112-1"));
+        assert!(dtext.contains("Status: changed"));
+        assert!(dtext.contains("Word changes: 120 -> 126 (+10 / -4, 11.7% changed)"));
+        assert!(dtext.contains("~~déterminante~~ **dont l'importance est déterminante**"));
+    }
+
+    #[test]
+    fn tool_schemas_keep_ten_tools_and_expose_filters_and_include_fate() {
+        let defs = list_tool_definitions();
+        assert_eq!(defs.len(), 10, "MCP tool surface MUST stay at exactly 10 tools");
+        let names: Vec<&str> = defs
+            .iter()
+            .map(|d| d["name"].as_str().expect("tool name"))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "search_law",
+                "get_document",
+                "get_documents_batch",
+                "get_citations",
+                "check_in_force",
+                "verify_citations",
+                "diff_versions",
+                "list_sources",
+                "get_account_balance",
+                "send_feedback",
+            ]
+        );
+
+        let by_name = |n: &str| {
+            defs.iter()
+                .find(|d| d["name"] == n)
+                .unwrap_or_else(|| panic!("missing tool {n}"))
+        };
+
+        let search_desc = by_name("search_law")["description"].as_str().unwrap();
+        let front_prefix: String = search_desc.chars().take(360).collect();
+        for kw in [
+            "Légifrance",
+            "Code civil",
+            "Code du travail",
+            "Code de commerce",
+            "CGI",
+            "JORF",
+            "BOFiP",
+            "Cour de cassation",
+            "Conseil d'État",
+            "Conseil constitutionnel",
+            "QPC",
+            "KALI",
+            "CNIL",
+            "ADLC",
+            "EUR-Lex",
+            "CJEU",
+        ] {
+            assert!(
+                front_prefix.contains(kw),
+                "search_law description should front-load '{kw}' for LLM tool selection: {front_prefix}"
+            );
+        }
+
+        let search_props = &by_name("search_law")["inputSchema"]["properties"];
+        assert!(search_props.get("date").is_some());
+        assert!(search_props.get("as_of_date").is_some());
+        assert!(search_props.get("decision_date_from").is_some());
+        assert!(search_props.get("decision_date_to").is_some());
+        assert_eq!(
+            search_props["authority_level"]["enum"],
+            json!(["all", "published", "landmark"])
+        );
+        let auth_desc = search_props["authority_level"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !auth_desc.contains("index refresh") && !auth_desc.contains("JUDICC"),
+            "authority_level schema description must not leak internal index-refresh notes: {auth_desc}"
+        );
+        assert_eq!(search_props["cites"]["maxLength"], 512);
+
+        for tool in ["search_law", "get_citations", "check_in_force", "verify_citations"] {
+            let props = &by_name(tool)["inputSchema"]["properties"];
+            assert!(
+                props.get("date").is_some() && props.get("as_of_date").is_some(),
+                "{tool} must expose both 'date' and 'as_of_date' symmetrically"
+            );
+        }
+
+        for tool in ["get_document", "get_citations", "check_in_force"] {
+            let props = &by_name(tool)["inputSchema"]["properties"];
+            assert_eq!(
+                props["include_fate"]["type"], "boolean",
+                "{tool} must expose boolean include_fate"
+            );
+            assert_eq!(props["include_fate"]["default"], false);
+            let fate_desc = props["include_fate"]["description"].as_str().unwrap();
+            assert!(
+                fate_desc.contains("QPC"),
+                "{tool} include_fate description should document QPC review: {fate_desc}"
+            );
+            if tool != "check_in_force" {
+                assert!(
+                    fate_desc.contains("appellate review"),
+                    "{tool} include_fate description should document appellate review: {fate_desc}"
+                );
+            }
+        }
+
+        let citations_props = &by_name("get_citations")["inputSchema"]["properties"];
+        assert_eq!(citations_props["per_source_limit"]["type"], "integer");
+        assert_eq!(citations_props["per_source_limit"]["minimum"], 1);
+        assert_eq!(citations_props["per_source_limit"]["maximum"], 50);
+        assert!(
+            citations_props["per_source_limit"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("cited_by")
+        );
+
+        assert!(
+            by_name("verify_citations")["inputSchema"]["properties"]
+                .get("include_fate")
+                .is_none()
+        );
+        assert!(
+            by_name("get_documents_batch")["inputSchema"]["properties"]["items"]["items"]
+                ["properties"]
+                .get("include_fate")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn precision_filter_request_serialization_and_param_validation() {
+        let minimal_search = SearchRequest {
+            query: "article 1240".to_string(),
+            mode: None,
+            date: None,
+            decision_date_from: None,
+            decision_date_to: None,
+            authority_level: None,
+            cites: None,
+            sources: None,
+            exclude: None,
+            limit: None,
+            include_contents: None,
+            include_snippets: None,
+            snippet_max_chars: None,
+            include_visas: None,
+        };
+        let min_val = serde_json::to_value(&minimal_search).unwrap();
+        assert!(min_val.get("decision_date_from").is_none());
+        assert!(min_val.get("decision_date_to").is_none());
+        assert!(min_val.get("authority_level").is_none());
+        assert!(min_val.get("cites").is_none());
+
+        let filtered_search = SearchRequest {
+            decision_date_from: Some("2020-01-01".to_string()),
+            decision_date_to: Some("2025-12-31".to_string()),
+            authority_level: Some("landmark".to_string()),
+            cites: Some("LEGI:LEGIARTI000032041571".to_string()),
+            ..minimal_search
+        };
+        let filt_val = serde_json::to_value(&filtered_search).unwrap();
+        assert_eq!(filt_val["decision_date_from"], "2020-01-01");
+        assert_eq!(filt_val["decision_date_to"], "2025-12-31");
+        assert_eq!(filt_val["authority_level"], "landmark");
+        assert_eq!(filt_val["cites"], "LEGI:LEGIARTI000032041571");
+
+        let lookup_default = LookupRequest {
+            doc_id: Some("LEGI:LEGIARTI000032041571".to_string()),
+            source: None,
+            id: None,
+            path: None,
+            all: None,
+            include_fate: None,
+        };
+        assert!(
+            serde_json::to_value(&lookup_default)
+                .unwrap()
+                .get("include_fate")
+                .is_none()
+        );
+        let lookup_fate = LookupRequest {
+            include_fate: Some(true),
+            ..lookup_default
+        };
+        assert_eq!(
+            serde_json::to_value(&lookup_fate).unwrap()["include_fate"],
+            true
+        );
+
+        let client = ApiClient::new("http://127.0.0.1:1", std::time::Duration::from_millis(50))
+            .expect("client");
+
+        for bad_args in [
+            json!({
+                "query": "faute",
+                "decision_date_from": "2025-05-01",
+                "decision_date_to": "2024-01-01"
+            }),
+            json!({
+                "query": "faute",
+                "authority_level": "supreme"
+            }),
+            json!({
+                "query": "faute",
+                "cites": "   "
+            }),
+            json!({
+                "query": "faute",
+                "cites": "LEGI:123\n456"
+            }),
+        ] {
+            let err = execute_tool(&client, None, None, "search_law", bad_args.clone())
+                .await
+                .expect_err(&format!("expected InvalidParams for {bad_args}"));
+            assert!(
+                matches!(err, ToolDispatchError::InvalidParams(_)),
+                "unexpected error for {bad_args}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn formatters_render_authority_normative_fate_and_filters_additively() {
+        let search_with_filters = json!({
+            "request_id": "req_f1",
+            "elapsed_ms": 4.2,
+            "filters": {
+                "decision_date_from": "2020-01-01",
+                "decision_date_to": "2025-12-31",
+                "authority_level": "landmark",
+                "cites": "LEGI:LEGIARTI000032041571"
+            },
+            "results": []
+        });
+        let stext = format_search_response(
+            "responsabilité",
+            &search_with_filters,
+            &ResponseMetadata::default(),
+        );
+        assert!(stext.contains("Filters: decision_date_from=2020-01-01 | decision_date_to=2025-12-31 | authority_level=landmark | cites=LEGI:LEGIARTI000032041571"));
+
+        let fate_obj = json!({
+            "status": "unconstitutional",
+            "constitutional_review": [
+                {
+                    "doc_id": "CONSTIT:CONSTEXT000099990001",
+                    "decision_number": "2023-1050 QPC",
+                    "decision_date": "2023-06-11",
+                    "outcome": "unconstitutional",
+                    "binding_confidence": "clause_exact",
+                    "abrogation_deferred": true,
+                    "predates_target_version": false
+                }
+            ],
+            "supreme_court_citations": {
+                "total_constit": 1,
+                "total_supreme": 4,
+                "recent_highlights": [
+                    {
+                        "doc_id": "JUDICC:65eacc6681289f00087e6e1c",
+                        "source": "JUDICC",
+                        "title": "Cour de cassation, Assemblée plénière, 8 mars 2024",
+                        "decision_date": "2024-03-08",
+                        "formation": "Assemblée plénière",
+                        "publication_tier": "plenary_published",
+                        "solution": "Cassation",
+                        "is_plenary_court": true,
+                        "is_published_landmark": true
+                    }
+                ]
+            },
+            "coverage_note": "Constitutional QPC review and supreme-court citations computed deterministically."
+        });
+
+        let lookup_payload = json!({
+            "request_id": "req_l1",
+            "documents": [
+                {
+                    "doc_id": "JUDICC:65eacc6681289f00087e6e1c",
+                    "source": "JUDICC",
+                    "id": "65eacc6681289f00087e6e1c",
+                    "title": "Cour de cassation, Assemblée plénière, 8 mars 2024",
+                    "state": "Cassation",
+                    "authority": {
+                        "jurisdiction_level": "supreme",
+                        "formation": "Assemblée plénière",
+                        "publication_tier": "plenary_published",
+                        "solution": "Cassation",
+                        "is_plenary_court": true,
+                        "is_published_landmark": true
+                    },
+                    "body": "La Cour casse et annule."
+                }
+            ],
+            "normative_fate": fate_obj
+        });
+        let req = LookupRequest {
+            doc_id: Some("JUDICC:65eacc6681289f00087e6e1c".to_string()),
+            source: None,
+            id: None,
+            path: None,
+            all: None,
+            include_fate: Some(true),
+        };
+        let ltext = format_lookup_response(&req, &lookup_payload, &ResponseMetadata::default());
+        assert!(ltext.contains("Authority: supreme | formation: Assemblée plénière | tier: plenary_published | solution: Cassation | [plenary, landmark]"));
+        assert!(ltext.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 4"));
+        assert!(ltext.contains("2023-1050 QPC (2023-06-11): unconstitutional [clause_exact], deferred abrogation"));
+        assert!(ltext.contains("Supreme highlight: JUDICC:65eacc6681289f00087e6e1c"));
+
+        let graph_payload = json!({
+            "request_id": "req_g1",
+            "elapsed_ms": 2.0,
+            "total_citing": 2,
+            "normative_fate": fate_obj,
+            "results": [
+                {
+                    "doc_id": "CONSTIT:CONSTEXT000099990001",
+                    "source": "CONSTIT",
+                    "id": "CONSTEXT000099990001",
+                    "title": "Décision n° 2023-1050 QPC",
+                    "authority": {
+                        "jurisdiction_level": "constitutional",
+                        "formation": "Conseil constitutionnel",
+                        "publication_tier": "constit",
+                        "solution": "mixed",
+                        "is_plenary_court": true,
+                        "is_published_landmark": true,
+                        "qpc_dispositif": {
+                            "decision_number": "2023-1050 QPC",
+                            "overall_outcome": "mixed",
+                            "has_deferred_abrogation": true,
+                            "deferred_abrogation_date": "2025-01-01"
+                        }
+                    }
+                }
+            ]
+        });
+        let gtext = format_graph_response(
+            "LEGI:LEGIARTI_L114_6",
+            "cited_by",
+            &graph_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(gtext.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 4"));
+        assert!(gtext.contains("Authority: constitutional | formation: Conseil constitutionnel | tier: constit | solution: mixed | [plenary, landmark] | 2023-1050 QPC: mixed (deferred abrogation: 2025-01-01)"));
+
+        let in_force_payload = json!({
+            "request_id": "req_if2",
+            "elapsed_ms": 1.5,
+            "status": "in_force",
+            "in_force": true,
+            "versions": [],
+            "normative_fate": fate_obj
+        });
+        let iftext = format_in_force_response(
+            "LEGI:LEGIARTI_L114_6",
+            &in_force_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(iftext.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 4"));
+    }
+
+    #[tokio::test]
+    async fn per_source_limit_serialization_and_validation() {
+        let minimal_graph = GraphRequest {
+            doc_id: Some("LEGI:LEGIARTI000032041571".to_string()),
+            citation: None,
+            date: None,
+            date_from: None,
+            sort_by: None,
+            sources: None,
+            exclude: None,
+            limit: None,
+            per_source_limit: None,
+            include_titles: Some(true),
+            include_fate: None,
+        };
+        assert!(
+            serde_json::to_value(&minimal_graph)
+                .unwrap()
+                .get("per_source_limit")
+                .is_none()
+        );
+        let capped_graph = GraphRequest {
+            per_source_limit: Some(5),
+            ..minimal_graph
+        };
+        assert_eq!(
+            serde_json::to_value(&capped_graph).unwrap()["per_source_limit"],
+            5
+        );
+
+        let client = ApiClient::new("http://127.0.0.1:1", std::time::Duration::from_millis(50))
+            .expect("client");
+        for bad_args in [
+            json!({
+                "doc_id": "LEGI:LEGIARTI000032041571",
+                "direction": "cited_by",
+                "per_source_limit": 0
+            }),
+            json!({
+                "doc_id": "LEGI:LEGIARTI000032041571",
+                "direction": "cited_by",
+                "per_source_limit": 51
+            }),
+            json!({
+                "doc_id": "LEGI:LEGIARTI000032041571",
+                "direction": "cites",
+                "per_source_limit": 0
+            }),
+        ] {
+            let err = execute_tool(&client, None, None, "get_citations", bad_args.clone())
+                .await
+                .expect_err(&format!("expected InvalidParams for {bad_args}"));
+            assert!(
+                matches!(err, ToolDispatchError::InvalidParams(_)),
+                "unexpected error for {bad_args}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_authority_badges_and_appellate_fate_rendering() {
+        // 1. Hydrated judicial / independent_authority / advisory hits render concise Authority badges,
+        // while unhydrated or non-judicial hits emit zero Authority clutter.
+        let search_payload = json!({
+            "request_id": "req_b2_s1",
+            "elapsed_ms": 5.0,
+            "results": [
+                {
+                    "doc_id": "ADLC:24-D-05",
+                    "source": "ADLC",
+                    "id": "24-D-05",
+                    "title": "Décision 24-D-05",
+                    "snippet": "Sanction pécuniaire pour pratiques anticoncurrentielles.",
+                    "authority": {
+                        "jurisdiction_level": "independent_authority",
+                        "publication_tier": "published",
+                        "solution": "Sanction ; Injonction",
+                        "is_plenary_court": false,
+                        "is_published_landmark": false
+                    }
+                },
+                {
+                    "doc_id": "CEAVIS:CW-100409",
+                    "source": "CEAVIS",
+                    "id": "CW-100409",
+                    "title": "Avis n° 408123",
+                    "snippet": "Avis rendu public sur le projet de loi.",
+                    "authority": {
+                        "jurisdiction_level": "advisory",
+                        "formation": "Assemblée générale",
+                        "publication_tier": "published",
+                        "is_plenary_court": false,
+                        "is_published_landmark": false
+                    }
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "source": "LEGI",
+                    "id": "LEGIARTI000032041571",
+                    "title": "Code civil — Article 1240",
+                    "snippet": "Tout fait quelconque de l'homme..."
+                },
+                {
+                    "doc_id": "JUDICC:65eacc6681289f00087e6e1c",
+                    "source": "JUDICC",
+                    "id": "65eacc6681289f00087e6e1c",
+                    "score": 15.0
+                }
+            ]
+        });
+        let stext = format_search_response(
+            "sanction avis",
+            &search_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(stext.contains("Authority: independent_authority | tier: published | solution: Sanction ; Injonction"));
+        assert!(stext.contains("Authority: advisory | formation: Assemblée générale | tier: published"));
+        assert_eq!(
+            stext.matches("   Authority: ").count(),
+            2,
+            "unhydrated and non-judicial hits must not emit Authority lines: {stext}"
+        );
+
+        // 2. Verified appellate reversal with mirror dedup + separate untyped higher-court citation
+        let reversed_fate = json!({
+            "status": "unknown",
+            "constitutional_review": [],
+            "supreme_court_citations": {
+                "total_constit": 0,
+                "total_supreme": 2,
+                "recent_highlights": []
+            },
+            "appellate_review": {
+                "status": "reversed",
+                "total_higher_court_citers": 2,
+                "reviews": [
+                    {
+                        "doc_id": "JUDICC:65eacc6681289f00087e6e1c",
+                        "source": "JUDICC",
+                        "title": "Cour de cassation, Civ. 1re, 8 mars 2024, n° 22-18.123",
+                        "decision_date": "2024-03-08",
+                        "formation": "Première chambre civile",
+                        "publication_tier": "published",
+                        "outcome": "cassation",
+                        "raw_solution": "Cassation",
+                        "match_method": "exact_contested_id",
+                        "is_plenary_court": false,
+                        "is_published_landmark": true,
+                        "alternate_doc_ids": ["CASS:JURITEXT000049123456"],
+                        "official_url": "https://www.courdecassation.fr/decision/65eacc6681289f00087e6e1c"
+                    }
+                ],
+                "higher_court_citations": [
+                    {
+                        "doc_id": "JUDICC:660000000000000000000001",
+                        "source": "JUDICC",
+                        "title": "Cour de cassation, Civ. 2e, 10 juin 2024",
+                        "decision_date": "2024-06-10",
+                        "formation": "Deuxième chambre civile",
+                        "publication_tier": "unpublished",
+                        "raw_solution": "Rejet"
+                    }
+                ]
+            },
+            "coverage_note": "Appellate review verified from Décision attaquée headers."
+        });
+        let mut rev_out = String::new();
+        format_normative_fate_section(&mut rev_out, reversed_fate.as_object().unwrap());
+        assert!(rev_out.contains("Appellate Review: status=reversed | verified reviews: 1 | higher-court citers: 2"));
+        assert!(rev_out.contains("Verified appellate review: JUDICC:65eacc6681289f00087e6e1c (JUDICC, 2024-03-08, Première chambre civile): outcome=cassation (raw: Cassation) [match: exact_contested_id] [landmark] (mirrors: CASS:JURITEXT000049123456)"));
+        assert!(rev_out.contains("Higher-court citation (untyped mention, not verified as appellate review): JUDICC:660000000000000000000001 (JUDICC, 2024-06-10, Deuxième chambre civile, citer solution: Rejet)"));
+
+        // An outcome read from the decision's text names its source; there is no raw label.
+        let text_fate = json!({
+            "status": "unknown",
+            "constitutional_review": [],
+            "appellate_review": {
+                "status": "reversed",
+                "total_higher_court_citers": 1,
+                "reviews": [
+                    {
+                        "doc_id": "CASS:JURITEXT000045000001",
+                        "source": "CASS",
+                        "title": "Cour de cassation, 3ème chambre civile, du 10 novembre 2021, 20-18.765",
+                        "decision_date": "2021-11-10",
+                        "publication_tier": "unpublished",
+                        "outcome": "cassation",
+                        "outcome_source": "dispositif",
+                        "match_method": "exact_court_date_docket",
+                        "is_plenary_court": false,
+                        "is_published_landmark": false
+                    }
+                ],
+                "higher_court_citations": []
+            }
+        });
+        let mut text_out = String::new();
+        format_normative_fate_section(&mut text_out, text_fate.as_object().unwrap());
+        assert!(text_out.contains("Verified appellate review: CASS:JURITEXT000045000001 (CASS, 2021-11-10): outcome=cassation [source: dispositif] [match: exact_court_date_docket]"), "{text_out}");
+
+        // 3. Open-world invariant: no_recorded_review must explicitly avoid claiming "upheld" or "final"
+        let unreviewed_fate = json!({
+            "status": "unknown",
+            "constitutional_review": [],
+            "supreme_court_citations": {
+                "total_constit": 0,
+                "total_supreme": 1,
+                "recent_highlights": []
+            },
+            "appellate_review": {
+                "status": "no_recorded_review",
+                "total_higher_court_citers": 1,
+                "reviews": [],
+                "higher_court_citations": [
+                    {
+                        "doc_id": "CASS:JURITEXT000048000001",
+                        "source": "CASS",
+                        "title": "Cour de cassation, Com., 4 avril 2024",
+                        "decision_date": "2024-04-04",
+                        "publication_tier": "unpublished"
+                    }
+                ]
+            },
+            "coverage_note": "Absence of recorded review does not imply upheld or final."
+        });
+        let mut unrev_out = String::new();
+        format_normative_fate_section(&mut unrev_out, unreviewed_fate.as_object().unwrap());
+        assert!(unrev_out.contains("no recorded appellate review in indexed corpus (does not imply upheld or final) | higher-court citers: 1"));
+        assert!(!unrev_out.contains("Verified appellate review:"));
+        assert!(unrev_out.contains("Higher-court citation (untyped mention, not verified as appellate review): CASS:JURITEXT000048000001"));
+    }
+
+    #[test]
+    fn format_verify_zero_citations_does_not_report_clean() {
+        let payload = json!({
+            "request_id": "req_ver_zero",
+            "elapsed_ms": 1.2,
+            "summary": {
+                "total": 0,
+                "valid_in_force": 0,
+                "abrogated": 0,
+                "superseded": 0,
+                "not_yet_in_force": 0,
+                "wrong_code": 0,
+                "not_found": 0,
+                "ambiguous": 0,
+                "clean": true
+            },
+            "results": []
+        });
+        let text = format_verify_response(&payload, &ResponseMetadata::default());
+        assert!(text.contains("Citation verification report (0 citation(s))"), "{text}");
+        assert!(
+            !text.contains("Verdict: CLEAN"),
+            "0 extracted citations must NEVER claim Verdict: CLEAN: {text}"
+        );
+        assert!(
+            text.contains("Verdict: NO CITATIONS FOUND (0 citations extracted; nothing verified)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn format_graph_handles_found_false_and_standalone_date_from() {
+        let not_found_payload = json!({
+            "request_id": "req_gr_nf",
+            "found": false,
+            "doc_id": "art. 99999 C. civ.",
+            "results": [],
+            "elapsed_ms": 0.9
+        });
+        let nf_text = format_graph_response(
+            "art. 99999 C. civ.",
+            "cited_by",
+            &not_found_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(nf_text.contains("target not found"), "{nf_text}");
+        assert!(
+            nf_text.contains("not found in the indexed citation graph"),
+            "{nf_text}"
+        );
+        assert!(
+            !nf_text.contains("No citations found for this document and filter."),
+            "found:false must not look like an existing document with 0 citations: {nf_text}"
+        );
+
+        let date_only_payload = json!({
+            "request_id": "req_gr_df",
+            "found": true,
+            "date_from": "2022-01-01",
+            "per_source_limit": 5,
+            "results": []
+        });
+        let df_text = format_graph_response(
+            "LEGI:LEGIARTI000032041571",
+            "cited_by",
+            &date_only_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(
+            df_text.contains("date_from: 2022-01-01 | per_source_limit: 5"),
+            "date_from must render even when sort_by is absent: {df_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn symmetric_date_and_as_of_date_aliases_and_conflict_rejection() {
+        // 1. Direct helper tests: single alias, matching dual, conflicting dual, invalid calendar dates.
+        assert_eq!(
+            resolve_temporal_date_alias(Some("2025-01-15".to_string()), None, "search_law")
+                .unwrap(),
+            Some("2025-01-15".to_string())
+        );
+        assert_eq!(
+            resolve_temporal_date_alias(None, Some("2025-01-15".to_string()), "search_law")
+                .unwrap(),
+            Some("2025-01-15".to_string())
+        );
+        assert_eq!(
+            resolve_temporal_date_alias(
+                Some("2025-01-15".to_string()),
+                Some("2025-01-15".to_string()),
+                "search_law"
+            )
+            .unwrap(),
+            Some("2025-01-15".to_string())
+        );
+        assert_eq!(
+            resolve_temporal_date_alias(None, None, "search_law").unwrap(),
+            None
+        );
+
+        let conflict = resolve_temporal_date_alias(
+            Some("2024-01-01".to_string()),
+            Some("2025-01-01".to_string()),
+            "check_in_force",
+        )
+        .expect_err("conflicting date and as_of_date must fail");
+        match conflict {
+            ToolDispatchError::InvalidParams(msg) => {
+                assert!(
+                    msg.contains("conflict") && msg.contains("date") && msg.contains("as_of_date"),
+                    "unexpected conflict error message: {msg}"
+                );
+            }
+            other => panic!("expected InvalidParams, got {other:?}"),
+        }
+
+        // 2. Deserialization preserves deny_unknown_fields while accepting both aliases across all 4 tools.
+        let s_args: SearchLawArgs = serde_json::from_value(json!({
+            "query": "article 1240 code civil",
+            "as_of_date": "2024-06-01"
+        }))
+        .unwrap();
+        assert_eq!(s_args.as_of_date.as_deref(), Some("2024-06-01"));
+        assert!(
+            serde_json::from_value::<SearchLawArgs>(json!({
+                "query": "article 1240",
+                "unknown_field": true
+            }))
+            .is_err(),
+            "SearchLawArgs must retain deny_unknown_fields"
+        );
+
+        let g_args: GetCitationsArgs = serde_json::from_value(json!({
+            "citation": "art. 1240 C. civ.",
+            "direction": "cited_by",
+            "as_of_date": "2024-06-01"
+        }))
+        .unwrap();
+        assert_eq!(g_args.as_of_date.as_deref(), Some("2024-06-01"));
+        assert!(
+            serde_json::from_value::<GetCitationsArgs>(json!({
+                "citation": "art. 1240 C. civ.",
+                "direction": "cited_by",
+                "bogus": 1
+            }))
+            .is_err(),
+            "GetCitationsArgs must retain deny_unknown_fields"
+        );
+
+        let c_args: CheckInForceArgs = serde_json::from_value(json!({
+            "citation": "art. 1240 C. civ.",
+            "date": "2024-06-01"
+        }))
+        .unwrap();
+        assert_eq!(c_args.date.as_deref(), Some("2024-06-01"));
+        assert!(
+            serde_json::from_value::<CheckInForceArgs>(json!({
+                "citation": "art. 1240 C. civ.",
+                "bogus": 1
+            }))
+            .is_err(),
+            "CheckInForceArgs must retain deny_unknown_fields"
+        );
+
+        let v_args: VerifyCitationsArgs = serde_json::from_value(json!({
+            "citations": ["art. 1240 C. civ."],
+            "date": "2024-06-01"
+        }))
+        .unwrap();
+        assert_eq!(v_args.date.as_deref(), Some("2024-06-01"));
+        assert!(
+            serde_json::from_value::<VerifyCitationsArgs>(json!({
+                "citations": ["art. 1240 C. civ."],
+                "bogus": 1
+            }))
+            .is_err(),
+            "VerifyCitationsArgs must retain deny_unknown_fields"
+        );
+
+        // 3. Dispatch rejects conflicting dual dates and invalid alias dates cleanly across all 4 tools.
+        let client = ApiClient::new("http://127.0.0.1:1", std::time::Duration::from_millis(50))
+            .expect("client");
+
+        for (tool, bad_args) in [
+            (
+                "search_law",
+                json!({ "query": "faute", "date": "2024-01-01", "as_of_date": "2025-01-01" }),
+            ),
+            (
+                "search_law",
+                json!({ "query": "faute", "as_of_date": "2024-02-30" }),
+            ),
+            (
+                "get_citations",
+                json!({ "citation": "art. 1240 C. civ.", "direction": "cited_by", "date": "2024-01-01", "as_of_date": "2025-01-01" }),
+            ),
+            (
+                "get_citations",
+                json!({ "citation": "art. 1240 C. civ.", "direction": "cited_by", "as_of_date": "not-a-date" }),
+            ),
+            (
+                "check_in_force",
+                json!({ "citation": "art. 1240 C. civ.", "date": "2024-01-01", "as_of_date": "2025-01-01" }),
+            ),
+            (
+                "check_in_force",
+                json!({ "citation": "art. 1240 C. civ.", "date": "2024-02-30" }),
+            ),
+            (
+                "verify_citations",
+                json!({ "citations": ["art. 1240 C. civ."], "date": "2024-01-01", "as_of_date": "2025-01-01" }),
+            ),
+            (
+                "verify_citations",
+                json!({ "citations": ["art. 1240 C. civ."], "date": "2024-02-30" }),
+            ),
+        ] {
+            let err = execute_tool(&client, None, None, tool, bad_args.clone())
+                .await
+                .expect_err(&format!("expected InvalidParams for {tool} with {bad_args}"));
+            assert!(
+                matches!(err, ToolDispatchError::InvalidParams(_)),
+                "unexpected error for {tool} ({bad_args}): {err:?}"
+            );
+        }
+    }
+}

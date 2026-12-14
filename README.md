@@ -1,0 +1,188 @@
+# dacrel-mcp
+
+Model Context Protocol (MCP) server for the [Dacrel](https://dacrel.com) French and European Union legal research API.
+
+Connect Claude, Cursor, ChatGPT, Mistral Le Chat, Codex, Gemini CLI, or any MCP client to **35 official French & EU open-data legal corpora** — returning exact `doc_id`, effective dates, legal state (`VIGUEUR`/`ABROGE`), and 1-click official permalinks (`legifrance.gouv.fr`, `eur-lex.europa.eu`) on every result.
+
+Zero query logging. Zero AI model training. MIT licensed.
+
+---
+
+## Quickstart
+
+### Option 1 — Hosted Server (Recommended, Zero Install)
+
+Point any Streamable HTTP MCP client at:
+
+```text
+https://mcp.dacrel.com/mcp
+```
+
+OAuth 2.1 (PKCE) opens in your browser automatically — no local binary and no API key to paste.
+
+### Option 2 — Local Binary (`stdio`)
+
+Install from source (Rust 1.85+):
+
+```bash
+cargo install --git https://github.com/dacrel/mcp
+```
+
+Create an API key at [dacrel.com/compte](https://dacrel.com/compte), verify your setup (0 credits), then connect your client:
+
+```bash
+export DACREL_API_KEY="dacrel_live_..."
+dacrel-mcp check
+```
+
+---
+
+## Client Setup
+
+### Claude Code
+
+```bash
+# Hosted (OAuth 2.1)
+claude mcp add --scope user --transport http dacrel https://mcp.dacrel.com/mcp
+
+# Local stdio
+claude mcp add --scope user dacrel -e DACREL_API_KEY=dacrel_live_... -- dacrel-mcp stdio
+```
+
+### Claude.ai & Claude Desktop
+
+- **Hosted connector:** Add `https://mcp.dacrel.com/mcp` in **Settings → Connectors** and sign in with OAuth.
+- **Local `stdio`** (`claude_desktop_config.json`):
+
+```json
+{
+  "mcpServers": {
+    "dacrel": {
+      "command": "dacrel-mcp",
+      "args": ["stdio"],
+      "env": {
+        "DACREL_API_KEY": "dacrel_live_your_api_key"
+      }
+    }
+  }
+}
+```
+
+### Cursor
+
+Add to `.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "dacrel": {
+      "url": "https://mcp.dacrel.com/mcp"
+    }
+  }
+}
+```
+
+*(For local `stdio`, use the same `command` / `args` / `env` block as Claude Desktop above.)*
+
+### Codex CLI
+
+```bash
+codex mcp add dacrel --url https://mcp.dacrel.com/mcp
+```
+
+### Gemini CLI
+
+```bash
+gemini mcp add --transport http dacrel https://mcp.dacrel.com/mcp
+```
+
+### ChatGPT & Mistral Le Chat
+
+Add a custom remote MCP connector pointing to `https://mcp.dacrel.com/mcp` and authorize via OAuth 2.1.
+
+---
+
+## Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `search_law` | Ranked `fast` or `hybrid` search across 35 official corpora (`LEGI`, `JORF`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `BOFIP`, `CNIL`, `EURLEX`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`, and more). Supports `date`, `decision_date_from`/`decision_date_to`, `authority_level` (`all`/`published`/`landmark`), `cites`, `sources`/`exclude`, default snippets (`include_snippets`), inline visas (`include_visas`), and `authority` badges. |
+| `get_document` | Fetch a canonical document by `doc_id` (`LEGI:LEGIARTI000032041571`) or `source` + `id`, with `path`/`all` disambiguation and optional `include_fate` (`normative_fate`). |
+| `get_documents_batch` | Fetch 1–25 canonical documents in one round-trip with per-item `ok`, `not_found`, `ambiguous`, or `error` status. |
+| `get_citations` | Traverse outgoing (`cites`) or incoming (`cited_by`) citations by `doc_id` or natural citation, with `sort_by` (`authority`/`recent`), `date_from`, `per_source_limit`, and optional `include_fate`. |
+| `check_in_force` | Verify whether a statute or `doc_id` is `in_force`, `abrogated`, `superseded`, `not_yet_in_force`, or `unknown` on an optional `as_of_date`, with version timeline and optional `include_fate`. |
+| `verify_citations` | Cite-check 1–50 citations or raw draft brief text (up to 32 KiB) in one call, flagging abrogations, supersessions, wrong codes, and missing citations with official URLs. |
+| `diff_versions` | Deterministic legal redline comparing a citation across `date_from`/`date_to` or two canonical `doc_id_a`/`doc_id_b` records. |
+| `list_sources` | List all 35 official corpora, publisher attributions, and document counts (0 credits). |
+| `get_account_balance` | Retrieve credit balance, live pricing, and 30-day usage summary (0 credits). |
+| `send_feedback` | Report a bug, missing document, or citation issue to the Dacrel team (0 credits; never include client PII). |
+
+> **Open-world appellate review rule (`include_fate: true`):** `normative_fate` separates verified `appellate_review` entries from untyped `higher_court_citations`. `no_recorded_review` means no appellate review was found in the indexed corpus — it does **not** imply a ruling was upheld or is final.
+
+## Prompts & Resources
+
+- **Prompts:** `research_french_law`, `verify_legal_citation`, `audit_legal_brief`
+- **Resources:** `dacrel://sources` (live JSON catalog), `dacrel://guide` (agent retrieval guide), `dacrel://doc/{source}/{id}` (direct document template)
+- **Agent Skill:** Copy [`SKILL.md`](SKILL.md) to `~/.claude/skills/dacrel-french-eu-law/SKILL.md` (or your agent's skills directory) for strict dated-citation and verification discipline.
+
+---
+
+## Self-Hosting (`http` mode)
+
+```bash
+dacrel-mcp http \
+  --bind 127.0.0.1:8090 \
+  --api-url https://dacrel.com \
+  --oauth-issuer https://dacrel.com \
+  --public-url https://mcp.dacrel.com
+```
+
+Build with optional OpenTelemetry OTLP/HTTP trace export:
+
+```bash
+cargo build --release --features otlp
+```
+
+### HTTP Routes
+
+| Route | Purpose |
+| --- | --- |
+| `POST` / `OPTIONS` / `GET` / `DELETE /mcp` | Streamable HTTP MCP endpoint (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`). Forwards caller `Authorization: Bearer <token>`. |
+| `GET /.well-known/mcp/server-card.json` | Public zero-auth MCP discovery card (alias: `/.well-known/mcp.json`). |
+| `GET /.well-known/oauth-protected-resource` | RFC 9728 OAuth 2.1 Protected Resource Metadata. |
+| `GET /livez`, `/readyz`, `/health` | Liveness and upstream readiness probes. |
+| `GET /metrics` | Prometheus metrics (`DACREL_METRICS_TOKEN` or direct loopback only). |
+
+### Configuration
+
+| Flag | Environment Variable | Default | Scope |
+| --- | --- | --- | --- |
+| `--api-url` | `DACREL_API_URL` | `https://dacrel.com` | all |
+| `--api-key` | `DACREL_API_KEY` | *(unset)* | `stdio`, `check` |
+| `--timeout-secs` | `DACREL_TIMEOUT_SECS` | `60` | all |
+| `--log-format` | `DACREL_LOG_FORMAT` | `compact` (`compact` \| `json`) | all |
+| `--otlp-endpoint` | `DACREL_OTLP_ENDPOINT` | *(unset; requires `--features otlp`)* | all |
+| `--otel-sample-ratio` | `DACREL_OTEL_SAMPLE_RATIO` | `1.0` (`0.0..=1.0`) | all |
+| `--bind` | `DACREL_MCP_BIND` | `127.0.0.1:8090` | `http` |
+| `--oauth-issuer` | `DACREL_OAUTH_ISSUER` | *(unset)* | `http` |
+| `--public-url` | `DACREL_MCP_PUBLIC_URL` | *(derived from Host)* | `http` |
+| `--metrics-token` | `DACREL_METRICS_TOKEN` | *(unset — loopback only)* | `http` |
+| `--allowed-origins` | `DACREL_MCP_ALLOWED_ORIGINS` | *(unset)* | `http` |
+| `--max-inflight` | `DACREL_MCP_MAX_INFLIGHT` | `256` | `http` |
+
+---
+
+## Development
+
+```bash
+cargo test --locked
+cargo test --features otlp --locked
+cargo clippy --all-targets --features otlp --locked -- -D warnings
+```
+
+All tests run completely offline using an in-process mock gateway.
+
+## Security & License
+
+- Security disclosures: see [SECURITY.md](SECURITY.md)
+- License: MIT — see [LICENSE](LICENSE)

@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            targets: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            targets: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install NASM (Windows aws-lc-sys assembly)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --no-progress --yes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          if (Test-Path "$env:ProgramFiles\NASM") {
+            Add-Content -Path $env:GITHUB_PATH -Value "$env:ProgramFiles\NASM"
+          }
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          for target in ${{ matrix.targets }}; do
+            rustup target add "${target}"
+          done
+          rustc --version
+          cargo --version
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            nasm -version
+          fi
+
+      - name: Build & package release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          ref_label="${GITHUB_REF_NAME//\//-}"
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "${target}"
+            name="dacrel-mcp-${ref_label}-${target}"
+            if [[ "${{ matrix.archive }}" == "zip" ]]; then
+              cp "target/${target}/release/dacrel-mcp.exe" "dist/"
+              cp LICENSE README.md SKILL.md "dist/"
+              (cd dist && 7z a "${name}.zip" dacrel-mcp.exe LICENSE README.md SKILL.md)
+              rm -f dist/dacrel-mcp.exe dist/LICENSE dist/README.md dist/SKILL.md
+            else
+              tar -czf "dist/${name}.tar.gz" \
+                -C "target/${target}/release" dacrel-mcp \
+                -C "${GITHUB_WORKSPACE}" LICENSE README.md SKILL.md
+            fi
+          done
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          sha256sum dacrel-mcp-* > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attest build provenance
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/*
+
+      - name: Create GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release create "${GITHUB_REF_NAME}" artifacts/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "dacrel-mcp ${GITHUB_REF_NAME}" \
+            --generate-notes

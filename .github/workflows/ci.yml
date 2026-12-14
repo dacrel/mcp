@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Build, Lint & Test (Rust)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Guard against stdout pollution (no print!/println! outside src/main.rs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          matches=$(find src -type f -name '*.rs' ! -path 'src/main.rs' -print0 \
+            | xargs -0 -r grep -HnE '(^|[^[:alnum:]_])print(ln)?[[:space:]]*!' \
+            | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [[ -n "$matches" ]]; then
+            echo "::error::Stdout pollution guard failed: print!/println! is forbidden outside src/main.rs"
+            echo "$matches"
+            exit 1
+          fi
+
+      - name: Ensure stable Rust toolchain (>= 1.85, edition 2024)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Clippy lint check (default & otlp)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo clippy --all-targets --features otlp --locked -- -D warnings
+
+      - name: Run test suite (default & otlp)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked
+          cargo test --features otlp --locked
+
+      - name: Build release binary (default & otlp)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked
+          cargo build --release --features otlp --locked
+
+  audit:
+    name: Security Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: cargo-audit
+
+      - name: Audit Cargo.lock for security advisories
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo-audit audit --file Cargo.lock

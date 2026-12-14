@@ -1,0 +1,531 @@
+use std::sync::OnceLock;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::mcp::tools::validate_iso_date_str;
+
+const MAX_PROMPT_QUESTION_CHARS: usize = 4096;
+const MAX_PROMPT_CITATION_CHARS: usize = 512;
+const MAX_PROMPT_BRIEF_TEXT_BYTES: usize = 32 * 1024;
+
+#[derive(Debug)]
+pub enum PromptDispatchError {
+    UnknownPrompt(String),
+    InvalidParams(String),
+}
+
+pub fn cached_prompts_list_result() -> &'static Value {
+    static PROMPTS_LIST_RESULT: OnceLock<Value> = OnceLock::new();
+    PROMPTS_LIST_RESULT.get_or_init(|| json!({ "prompts": list_prompt_definitions() }))
+}
+
+pub fn list_prompt_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "research_french_law",
+            "description": "Guided French and EU legal research workflow enforcing canonical doc_id citations, effective dates, legal state, and open-world appellate review checks.",
+            "arguments": [
+                {
+                    "name": "question",
+                    "description": "The French or EU legal research question to investigate.",
+                    "required": true
+                },
+                {
+                    "name": "as_of_date",
+                    "description": "Optional temporal anchor in YYYY-MM-DD format (e.g. '2025-01-15') to research law in force on that date.",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "verify_legal_citation",
+            "description": "Verify whether a cited French or EU article or court decision exists, its version in force on an optional date, its normative fate, and citing authorities.",
+            "arguments": [
+                {
+                    "name": "citation",
+                    "description": "Legal citation or canonical doc_id to verify (e.g. 'Article 1240 du Code civil' or 'LEGI:LEGIARTI000032041571').",
+                    "required": true
+                },
+                {
+                    "name": "as_of_date",
+                    "description": "Optional reference date in YYYY-MM-DD format to check which version was in force on that date.",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "audit_legal_brief",
+            "description": "Audit a draft French or EU legal brief by batch cite-checking every reference, redlining amended statutes, and verifying normative fate on decisive authorities.",
+            "arguments": [
+                {
+                    "name": "brief_text",
+                    "description": "Draft legal brief, memo excerpt, or list of French/EU legal citations to audit.",
+                    "required": true
+                },
+                {
+                    "name": "as_of_date",
+                    "description": "Optional reference date in YYYY-MM-DD format (e.g. '2025-01-15') for temporal validity checking.",
+                    "required": false
+                },
+                {
+                    "name": "compare_from_date",
+                    "description": "Optional earlier date in YYYY-MM-DD format to redline amended statutory provisions via diff_versions against as_of_date or current law.",
+                    "required": false
+                }
+            ]
+        }),
+    ]
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResearchFrenchLawArgs {
+    question: String,
+    as_of_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyLegalCitationArgs {
+    citation: String,
+    as_of_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditLegalBriefArgs {
+    brief_text: String,
+    as_of_date: Option<String>,
+    compare_from_date: Option<String>,
+}
+
+pub fn get_prompt(name: &str, arguments: Value) -> Result<Value, PromptDispatchError> {
+    let args = match arguments {
+        Value::Null => json!({}),
+        other => other,
+    };
+
+    match name {
+        "research_french_law" => build_research_french_law(args),
+        "verify_legal_citation" => build_verify_legal_citation(args),
+        "audit_legal_brief" => build_audit_legal_brief(args),
+        other => Err(PromptDispatchError::UnknownPrompt(other.to_string())),
+    }
+}
+
+fn parse_optional_date(
+    raw: Option<String>,
+    prompt_name: &str,
+    field_name: &str,
+) -> Result<Option<String>, PromptDispatchError> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            validate_iso_date_str(trimmed, prompt_name, field_name)
+                .map_err(PromptDispatchError::InvalidParams)?;
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+}
+
+fn build_research_french_law(raw_args: Value) -> Result<Value, PromptDispatchError> {
+    let args: ResearchFrenchLawArgs = serde_json::from_value(raw_args).map_err(|e| {
+        PromptDispatchError::InvalidParams(format!("Invalid research_french_law arguments: {e}"))
+    })?;
+
+    if args.question.chars().any(char::is_control) {
+        return Err(PromptDispatchError::InvalidParams(
+            "research_french_law 'question' must not contain control characters.".to_string(),
+        ));
+    }
+    let question = args.question.trim();
+    if question.is_empty() {
+        return Err(PromptDispatchError::InvalidParams(
+            "research_french_law 'question' must be a non-empty string.".to_string(),
+        ));
+    }
+    if question.chars().count() > MAX_PROMPT_QUESTION_CHARS {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "research_french_law 'question' must not exceed {MAX_PROMPT_QUESTION_CHARS} characters."
+        )));
+    }
+
+    let as_of_date = parse_optional_date(args.as_of_date, "research_french_law", "as_of_date")?;
+    let date_clause = match as_of_date.as_deref() {
+        Some(d) => format!("Temporal anchor: {d} (pass `date: \"{d}\"` to `search_law` and `get_citations`, and `as_of_date: \"{d}\"` to `check_in_force` so results reflect law in force on {d})."),
+        None => "Temporal anchor: current law in force (omit `date`/`as_of_date`, or specify one if the question turns on historical facts).".to_string(),
+    };
+
+    let prompt_text = format!(
+        "Conduct rigorous French / EU legal research on the following question using the Dacrel MCP tools.\n\
+\n\
+Question: {question}\n\
+{date_clause}\n\
+\n\
+Follow this step-by-step workflow:\n\
+1. **Locate primary authorities across angles (`search_law`)**:\n\
+   - Batch/parallelize initial `search_law` queries across distinct legal angles (statutory regime, controlling case law, administrative/tax/competition/financial/EU doctrine) in a single first round rather than probing one query at a time.\n\
+   - Use `mode: \"hybrid\"` for conceptual legal questions and `mode: \"fast\"` for exact article lookups. Filter with `sources` across the 35 public open-data corpora (e.g. `[\"LEGI\", \"CASS\", \"JUDICC\", \"DCE\", \"JADE\", \"CONSTIT\", \"EURLEX\"]`, or specialized sources such as `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`) when appropriate; consult `list_sources` or `dacrel://sources` if unsure of dataset codes.\n\
+   - Narrow case-law noise with `decision_date_from` / `decision_date_to` (`YYYY-MM-DD`), `authority_level` (`\"all\"`, `\"published\"`, or `\"landmark\"` for plenary/Bulletin/Lebon/CONSTIT rulings), and `cites` (restricting hits to decisions citing a specific canonical `doc_id` or natural citation like `\"art. 1240 C. civ.\"`).\n\
+   - Inspect the default snippets, inline governing visas (`include_visas: true` by default when `include_contents` is omitted/false), and hydrated `authority` badges (jurisdiction level, formation, publication tier, solution) before hydrating full bodies.\n\
+2. **Expand the citation graph early (`get_citations`)**:\n\
+   - Before reading dozens of search hits blindly, call `get_citations` on anchor statutory articles and key rulings to map controlling authority:\n\
+     * `direction: \"cited_by\"` (accepting `doc_id` or natural `citation`, with `sort_by: \"authority\"` for landmark rulings or `\"recent\"` + optional `date_from` for latest decisions, `per_source_limit` `1..=50` so one prolific court or dataset does not crowd out other sources, and optional `include_fate: true` for deterministic `normative_fate`) to discover controlling jurisprudence and later modifying texts.\n\
+     * `direction: \"cites\"` to uncover linked statutory visas and cross-referenced provisions.\n\
+3. **Batch-hydrate canonical full texts (`get_documents_batch`) & run targeted temporal / normative-fate checks (`check_in_force`, `get_document`)**:\n\
+   - Collect the canonical `doc_id` values (e.g. `LEGI:LEGIARTI000032041571`) of the decisive statutes and citing rulings and fetch them together in `get_documents_batch` (up to 25 items per call) rather than serial `get_document` calls.\n\
+   - If any item returns `status: \"ambiguous\"` with `candidate_paths`, re-fetch that item with the exact `path` or `all: true` so you read the exact applicable version.\n\
+   - Reserve `check_in_force` (with `citation` or `doc_id`, optional `as_of_date`, and `include_fate: true` for QPC constitutional review) for decisive, disputed, amended, or historical statutory provisions to confirm whether they are `in_force`, `superseded`, `abrogated`, or `not_yet_in_force` — do not re-check every background article whose state and effective dates are already confirmed in `search_law` or `get_documents_batch`.\n\
+   - For decisive lower-court decisions (`JUDILIBRE`, `CAPP`, `DCA`, `DTA`), call `get_document` (or `get_citations` with `direction: \"cited_by\"`) with `include_fate: true` to inspect `normative_fate.appellate_review`: strictly distinguish verified `appellate_review` entries (`reviews`) from untyped `higher_court_citations` (mere mentions, not verified appellate review), and **never** treat `no_recorded_review` as implying the decision was upheld or is final (open-world caveat).\n\
+4. **Synthesize with strict legal provenance**:\n\
+   - Never rely on memory for statutory wording or article numbering — quote and reason strictly from retrieved canonical records.\n\
+   - For EVERY legal authority cited, explicitly include:\n\
+     * Exact canonical `doc_id` (e.g. `LEGI:LEGIARTI000032041571`, `CASS:JURITEXT...`)\n\
+     * Effective version dates (`date_start` and `date_end`, if present)\n\
+     * Legal state (`VIGUEUR`, `MODIFIE`, `ABROGE`, `PERIME`, etc.), judicial `authority` badge (formation/publication tier), and any relevant `normative_fate` (QPC or verified `appellate_review` outcome, honoring the `no_recorded_review` open-world caveat)\n\
+     * Publisher/dataset attribution when reported by the API.\n\
+   - Clearly flag any repealed (`ABROGE`), superseded (`MODIFIE`), unconstitutional (QPC), reversed (`appellate_review`), or temporally out-of-scope provisions."
+    );
+
+    Ok(json!({
+        "description": "Step-by-step French and EU legal research workflow with mandatory canonical citations, version dates, and legal state.",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    }))
+}
+
+fn build_verify_legal_citation(raw_args: Value) -> Result<Value, PromptDispatchError> {
+    let args: VerifyLegalCitationArgs = serde_json::from_value(raw_args).map_err(|e| {
+        PromptDispatchError::InvalidParams(format!("Invalid verify_legal_citation arguments: {e}"))
+    })?;
+
+    if args.citation.chars().any(char::is_control) {
+        return Err(PromptDispatchError::InvalidParams(
+            "verify_legal_citation 'citation' must not contain control characters.".to_string(),
+        ));
+    }
+    let citation = args.citation.trim();
+    if citation.is_empty() {
+        return Err(PromptDispatchError::InvalidParams(
+            "verify_legal_citation 'citation' must be a non-empty string.".to_string(),
+        ));
+    }
+    if citation.chars().count() > MAX_PROMPT_CITATION_CHARS {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "verify_legal_citation 'citation' must not exceed {MAX_PROMPT_CITATION_CHARS} characters."
+        )));
+    }
+
+    let as_of_date = parse_optional_date(args.as_of_date, "verify_legal_citation", "as_of_date")?;
+    let date_clause = match as_of_date.as_deref() {
+        Some(d) => format!("Reference date (`as_of_date`): {d}. Verify which exact version was in force on {d} (pass `as_of_date: \"{d}\"` to `check_in_force` and `date: \"{d}\"` to `search_law` and `get_citations`)."),
+        None => "Reference date: current law in force (no historical `as_of_date` specified).".to_string(),
+    };
+
+    let prompt_text = format!(
+        "Verify the following French or EU legal citation using the Dacrel MCP tools.\n\
+\n\
+Citation to verify: {citation}\n\
+{date_clause}\n\
+\n\
+Follow this verification procedure:\n\
+1. **Deterministically check temporal validity, version history & QPC fate (`check_in_force`)**:\n\
+   - Call `check_in_force` directly with `doc_id` (if canonical `SOURCE:ID`) or `citation` (if a natural reference like `art. 1240 C. civ.`), passing `as_of_date` if provided and `include_fate: true` to compute deterministic `normative_fate` (Conseil constitutionnel QPC review, deferred abrogation, and supreme-court citations).\n\
+   - Inspect `status` (`in_force`, `abrogated`, `superseded`, `not_yet_in_force`, or `unknown`), `active_version`, `superseded_by`, `abrogated_on`, `normative_fate`, and the version timeline.\n\
+2. **Fetch canonical full text & appellate fate (`get_document` / `search_law`)**:\n\
+   - Call `get_document` with the resolved `active_version` `doc_id` (or queried `doc_id`) and `include_fate: true` (especially for court rulings in `JUDILIBRE`, `CAPP`, `DCA`, `DTA`) to read the verbatim wording, provenance, hydrated `authority` badge, and `normative_fate`.\n\
+   - For lower-court rulings, inspect `normative_fate.appellate_review`: strictly separate verified `appellate_review` entries (`reviews`) from untyped `higher_court_citations` (mere mentions, not verified appellate review), and **never** interpret `no_recorded_review` as implying the decision was upheld or is final (open-world caveat).\n\
+   - If `check_in_force` returned `unknown` (e.g. for case law or an unconventional reference), call `search_law` (using `date` if `as_of_date` was provided, plus optional `decision_date_from`/`decision_date_to`, `authority_level` `\"all\"|\"published\"|\"landmark\"`, `cites`, and default `include_visas`) to identify candidate `doc_id` records and inspect their `authority` badges, then fetch full canonical texts with `get_document` (`include_fate: true`) or `get_documents_batch`.\n\
+   - If `get_document` returns `ambiguous` with `candidate_paths`, inspect the versions using `all: true` or specific `path` values.\n\
+3. **Inspect citing and modifying texts (`get_citations`)**:\n\
+   - Call `get_citations` with `direction: \"cited_by\"` (accepting `doc_id` or `citation`, with `sort_by: \"authority\"` for landmark rulings or `\"recent\"` for latest decisions, optional `date_from`, `per_source_limit` `1..=50` so one prolific court does not crowd out other sources, and optional `include_fate: true`) to find modifying/repealing statutes and key interpreting decisions (`CASS`, `JUDICC`, `DCE`, `JADE`, `CONSTIT`).\n\
+   - Call `get_citations` with `direction: \"cites\"` to confirm statutory foundations or cross-referenced provisions.\n\
+4. **Deliver a structured verification verdict**:\n\
+   - State clearly: **Verified (`in_force`)**, **Superseded (`superseded` — citing `superseded_by`)**, **Repealed (`abrogated` — noting `abrogated_on`)**, **Not Yet In Force (`not_yet_in_force`)**, or **Not Found / Mismatched (`unknown`)**.\n\
+   - Include the exact `doc_id`, version dates (`date_start`/`date_end`), legal state, key wording excerpt from the canonical record, `normative_fate` findings (QPC review and/or verified `appellate_review` vs untyped `higher_court_citations`, explicitly noting that `no_recorded_review` does NOT imply upheld or final), and notable citing or modifying authorities."
+    );
+
+    Ok(json!({
+        "description": "Verify whether a French or EU legal citation exists, its version in force on an optional date, and texts that cite or modify it.",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    }))
+}
+
+fn build_audit_legal_brief(raw_args: Value) -> Result<Value, PromptDispatchError> {
+    let args: AuditLegalBriefArgs = serde_json::from_value(raw_args).map_err(|e| {
+        PromptDispatchError::InvalidParams(format!("Invalid audit_legal_brief arguments: {e}"))
+    })?;
+
+    if args
+        .brief_text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(PromptDispatchError::InvalidParams(
+            "audit_legal_brief 'brief_text' must not contain disallowed control characters."
+                .to_string(),
+        ));
+    }
+    let brief_text = args.brief_text.trim();
+    if brief_text.is_empty() {
+        return Err(PromptDispatchError::InvalidParams(
+            "audit_legal_brief 'brief_text' must be a non-empty string.".to_string(),
+        ));
+    }
+    if brief_text.len() > MAX_PROMPT_BRIEF_TEXT_BYTES {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "audit_legal_brief 'brief_text' must not exceed {MAX_PROMPT_BRIEF_TEXT_BYTES} bytes."
+        )));
+    }
+
+    let as_of_date = parse_optional_date(args.as_of_date, "audit_legal_brief", "as_of_date")?;
+    let compare_from_date = parse_optional_date(
+        args.compare_from_date,
+        "audit_legal_brief",
+        "compare_from_date",
+    )?;
+
+    let date_clause = match as_of_date.as_deref() {
+        Some(d) => format!("Reference date (`as_of_date`): {d} (pass `as_of_date: \"{d}\"` to `verify_citations` and `date_to: \"{d}\"` to `diff_versions`)."),
+        None => "Reference date: current law in force (omit `as_of_date` unless historical facts govern).".to_string(),
+    };
+    let compare_clause = match compare_from_date.as_deref() {
+        Some(from) => format!("Reform comparison baseline (`compare_from_date`): {from}. Run `diff_versions` with `date_from: \"{from}\"` on key amended statutes."),
+        None => "Reform comparison: whenever `verify_citations` flags a `superseded` or recently amended statute, run `diff_versions` between the cited version (`doc_id_a`) and the active replacement (`doc_id_b` / `superseded_by`) or across the relevant reform dates.".to_string(),
+    };
+
+    let prompt_text = format!(
+        "Audit the following French / EU legal brief for citation accuracy, temporal validity, wrong-code errors, and statutory reform changes using the Dacrel MCP tools.\n\
+\n\
+{date_clause}\n\
+{compare_clause}\n\
+\n\
+Draft brief / citations to audit:\n\
+---\n\
+{brief_text}\n\
+---\n\
+\n\
+Follow this step-by-step audit workflow:\n\
+1. **Batch cite-check the entire brief in one call (`verify_citations`)**:\n\
+   - Call `verify_citations` with `text` set to the brief excerpt (or `citations` if checking an explicit list of up to 50 citations) and `as_of_date` if specified.\n\
+   - Review the summary counts and inspect every citation status: `valid_in_force`, `abrogated`, `superseded`, `not_yet_in_force`, `wrong_code`, `not_found`, and `ambiguous`.\n\
+2. **Redline amended or superseded statutes (`diff_versions`)**:\n\
+   - For every `superseded` statute or provision affected by a reform (or when `compare_from_date` is set), call `diff_versions` (using either `doc_id_a` + `doc_id_b` or `citation` + `date_from`/`date_to`) to obtain word-change stats and the `unified_markdown` redline.\n\
+   - Summarize what substantively changed in wording and whether the brief's legal argument still holds.\n\
+3. **Resolve flagged citations, check normative fate & verify verbatim wording (`search_law`, `get_document`, `check_in_force`, `get_citations`, `get_documents_batch`)**:\n\
+   - For `wrong_code`, `abrogated`, or `not_found` hits, check `suggested_citation` or run `search_law` (snippets, `include_visas`, and hydrated `authority` badges are enabled by default; filter with `decision_date_from`/`decision_date_to`, `authority_level` `\"all\"|\"published\"|\"landmark\"`, and `cites`) to identify the right canonical authority.\n\
+   - For decisive statutes and lower-court rulings (`JUDILIBRE`, `CAPP`, `DCA`, `DTA`) relied on by the brief, run `check_in_force`, `get_document`, or `get_citations` (`direction: \"cited_by\"`, `per_source_limit` `1..=50`, optional `date_from`) with `include_fate: true` to inspect `normative_fate` (Conseil constitutionnel QPC review and verified `appellate_review` vs untyped `higher_court_citations`).\n\
+   - **Strict open-world caveat**: distinguish verified `appellate_review` entries (`reviews`) from untyped `higher_court_citations` (mere mentions, not verified appellate review), and **never** treat `no_recorded_review` as implying a lower-court decision was upheld or is final.\n\
+   - Batch-hydrate decisive texts in one round-trip with `get_documents_batch` (or read `dacrel://doc/{{source}}/{{id}}`) so every correction quotes canonical wording.\n\
+4. **Deliver a crisp legal audit report**:\n\
+   - Start with an overall verdict (`CLEAN` vs `FLAGGED` with issue counts).\n\
+   - Present a citation-by-citation audit table with: original citation, status, canonical `doc_id`, `official_url`, issue details (`abrogated_on` / `superseded_by` / `reason` / `suggested_citation` / `normative_fate` QPC or verified `appellate_review` flags), and exact redrafting recommendation.\n\
+   - Include concise redline summaries from `diff_versions` for any amended statutes and clearly state the open-world caveat whenever `no_recorded_review` is reported."
+    );
+
+    Ok(json!({
+        "description": "Audit a French or EU legal brief using verify_citations and diff_versions with exact canonical provenance and statutory redlines.",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompts_document_filters_fate_and_open_world_caveat() {
+        let research = get_prompt(
+            "research_french_law",
+            json!({ "question": "responsabilité civile" }),
+        )
+        .unwrap();
+        let research_text = research["messages"][0]["content"]["text"].as_str().unwrap();
+        for required in [
+            "35 public open-data corpora",
+            "ADLC",
+            "FICHESTRAVAIL",
+            "NATINF",
+            "JUFI",
+            "CEAVIS",
+            "CONVFISC",
+            "decision_date_from",
+            "decision_date_to",
+            "authority_level",
+            "cites",
+            "include_visas",
+            "authority",
+            "per_source_limit",
+            "date_from",
+            "include_fate",
+            "normative_fate",
+            "appellate_review",
+            "higher_court_citations",
+            "no_recorded_review",
+            "upheld or is final",
+        ] {
+            assert!(
+                research_text.contains(required),
+                "research_french_law prompt missing '{required}'"
+            );
+        }
+
+        let verify = get_prompt(
+            "verify_legal_citation",
+            json!({ "citation": "art. 1240 C. civ." }),
+        )
+        .unwrap();
+        let verify_text = verify["messages"][0]["content"]["text"].as_str().unwrap();
+        for required in [
+            "decision_date_from",
+            "decision_date_to",
+            "authority_level",
+            "include_visas",
+            "per_source_limit",
+            "date_from",
+            "include_fate",
+            "normative_fate",
+            "appellate_review",
+            "higher_court_citations",
+            "no_recorded_review",
+        ] {
+            assert!(
+                verify_text.contains(required),
+                "verify_legal_citation prompt missing '{required}'"
+            );
+        }
+
+        let audit = get_prompt(
+            "audit_legal_brief",
+            json!({ "brief_text": "Article 1240 du code civil" }),
+        )
+        .unwrap();
+        let audit_text = audit["messages"][0]["content"]["text"].as_str().unwrap();
+        for required in [
+            "decision_date_from",
+            "decision_date_to",
+            "authority_level",
+            "cites",
+            "include_visas",
+            "per_source_limit",
+            "date_from",
+            "include_fate",
+            "normative_fate",
+            "appellate_review",
+            "higher_court_citations",
+            "no_recorded_review",
+        ] {
+            assert!(
+                audit_text.contains(required),
+                "audit_legal_brief prompt missing '{required}'"
+            );
+        }
+    }
+
+    #[test]
+    fn prompts_enforce_length_and_control_char_bounds() {
+        // Exact boundary values succeed (including newlines/tabs in brief_text).
+        assert!(
+            get_prompt(
+                "research_french_law",
+                json!({ "question": "é".repeat(MAX_PROMPT_QUESTION_CHARS) })
+            )
+            .is_ok()
+        );
+        assert!(
+            get_prompt(
+                "verify_legal_citation",
+                json!({ "citation": "a".repeat(MAX_PROMPT_CITATION_CHARS) })
+            )
+            .is_ok()
+        );
+        assert!(
+            get_prompt(
+                "audit_legal_brief",
+                json!({ "brief_text": format!("Line 1\n\tLine 2\r\n{}", "x".repeat(MAX_PROMPT_BRIEF_TEXT_BYTES - 16)) })
+            )
+            .is_ok()
+        );
+
+        // Over-length arguments fail with InvalidParams.
+        assert!(matches!(
+            get_prompt(
+                "research_french_law",
+                json!({ "question": "a".repeat(MAX_PROMPT_QUESTION_CHARS + 1) })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            get_prompt(
+                "verify_legal_citation",
+                json!({ "citation": "a".repeat(MAX_PROMPT_CITATION_CHARS + 1) })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            get_prompt(
+                "audit_legal_brief",
+                json!({ "brief_text": "a".repeat(MAX_PROMPT_BRIEF_TEXT_BYTES + 1) })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+
+        // Control characters fail with InvalidParams.
+        assert!(matches!(
+            get_prompt(
+                "research_french_law",
+                json!({ "question": "responsabilité\x00civile" })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            get_prompt(
+                "research_french_law",
+                json!({ "question": "line1\nline2" })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            get_prompt(
+                "verify_legal_citation",
+                json!({ "citation": "art. 1240\x07 C. civ." })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+        assert!(matches!(
+            get_prompt(
+                "audit_legal_brief",
+                json!({ "brief_text": "Article 1240\x00 du code civil" })
+            ),
+            Err(PromptDispatchError::InvalidParams(_))
+        ));
+    }
+}
