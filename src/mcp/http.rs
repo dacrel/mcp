@@ -1226,7 +1226,7 @@ async fn mcp_post_handler(
 
         let output = state
             .server
-            .handle_payload_with_request_id(payload, Some(&token), Some(&request_id))
+            .handle_payload_serialized(payload, Some(&token), Some(&request_id))
             .await;
 
         // P0 OAuth 2.1 401 propagation: when upstream gateway rejects the Bearer token with 401,
@@ -1261,7 +1261,10 @@ async fn mcp_post_handler(
         }
 
         let (status_code, mut resp) = match output.response {
-            Some(json_resp) => (StatusCode::OK, json_response(StatusCode::OK, &json_resp)),
+            Some(json_resp) => {
+                let bytes = json_resp.to_json_vec().unwrap_or_else(|_| b"{}".to_vec());
+                (StatusCode::OK, json_bytes_response(StatusCode::OK, bytes))
+            }
             None => (StatusCode::ACCEPTED, StatusCode::ACCEPTED.into_response()),
         };
 
@@ -1978,12 +1981,16 @@ fn is_safe_token(value: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-fn json_response(status: StatusCode, body: &Value) -> Response {
-    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+fn json_bytes_response(status: StatusCode, bytes: Vec<u8>) -> Response {
     let mut resp = (status, bytes).into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     resp
+}
+
+fn json_response(status: StatusCode, body: &Value) -> Response {
+    let bytes = serde_json::to_vec(body).unwrap_or_else(|_| b"{}".to_vec());
+    json_bytes_response(status, bytes)
 }
 
 fn validate_json_content_type(headers: &HeaderMap) -> Result<(), String> {

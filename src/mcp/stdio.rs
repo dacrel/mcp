@@ -9,7 +9,9 @@ use tracing::Instrument as _;
 use tracing::instrument::WithSubscriber as _;
 use uuid::Uuid;
 
-use crate::mcp::{JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR, McpServer, jsonrpc_error};
+use crate::mcp::{
+    JSONRPC_INVALID_REQUEST, JSONRPC_PARSE_ERROR, JsonRpcResponse, McpServer, jsonrpc_error,
+};
 
 /// Maximum permitted byte length of a single line-delimited JSON-RPC 2.0 frame over stdio (1 MiB,
 /// matching the Streamable HTTP `/mcp` body limit).
@@ -485,13 +487,19 @@ fn log_task_join_error(result: Result<(), JoinError>) {
 
 async fn write_responses<W: AsyncWrite + Unpin>(
     mut writer: W,
-    mut out_rx: mpsc::Receiver<Value>,
+    mut out_rx: mpsc::Receiver<JsonRpcResponse>,
 ) -> std::io::Result<()> {
+    let mut buf: Vec<u8> = Vec::new();
     while let Some(resp) = out_rx.recv().await {
-        let mut serialized = serde_json::to_string(&resp)
+        buf.clear();
+        let est = resp.estimated_json_bytes().saturating_add(1);
+        if buf.capacity() < est {
+            buf.reserve(est);
+        }
+        resp.write_json_to(&mut buf)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        serialized.push('\n');
-        if let Err(err) = writer.write_all(serialized.as_bytes()).await {
+        buf.push(b'\n');
+        if let Err(err) = writer.write_all(&buf).await {
             if err.kind() == std::io::ErrorKind::BrokenPipe {
                 return Ok(());
             }
@@ -503,6 +511,9 @@ async fn write_responses<W: AsyncWrite + Unpin>(
             }
             return Err(err);
         }
+        if buf.capacity() > STDIO_BUF_SHRINK_THRESHOLD {
+            buf = Vec::new();
+        }
     }
     Ok(())
 }
@@ -511,7 +522,7 @@ async fn dispatch_incoming<R: AsyncBufRead + Unpin>(
     server: McpServer,
     api_key: Option<String>,
     mut reader: R,
-    out_tx: mpsc::Sender<Value>,
+    out_tx: mpsc::Sender<JsonRpcResponse>,
     max_line_bytes: usize,
 ) -> std::io::Result<()> {
     let api_key: Option<Arc<str>> = api_key.map(Arc::from);
@@ -531,14 +542,14 @@ async fn dispatch_incoming<R: AsyncBufRead + Unpin>(
         let immediate_response =
             match read_bounded_line(&mut reader, &mut line_buf, max_line_bytes).await? {
                 BoundedLine::Eof => break,
-                BoundedLine::TooLong => Some(jsonrpc_error(
+                BoundedLine::TooLong => Some(JsonRpcResponse::Dynamic(jsonrpc_error(
                     Value::Null,
                     JSONRPC_INVALID_REQUEST,
                     format!(
                         "JSON-RPC message exceeds maximum stdio line size of {max_line_bytes} bytes."
                     ),
                     None,
-                )),
+                ))),
                 BoundedLine::Line => match std::str::from_utf8(&line_buf) {
                     Ok(text) => {
                         let trimmed = text.trim_start_matches('\u{feff}').trim();
@@ -549,19 +560,19 @@ async fn dispatch_incoming<R: AsyncBufRead + Unpin>(
                             .get(..15)
                             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("content-length:"))
                         {
-                            Some(jsonrpc_error(
+                            Some(JsonRpcResponse::Dynamic(jsonrpc_error(
                                 Value::Null,
                                 JSONRPC_PARSE_ERROR,
                                 "MCP stdio uses newline-delimited JSON-RPC (one JSON object per line), not Content-Length headers.",
                                 None,
-                            ))
+                            )))
                         } else {
                             match serde_json::from_str::<Value>(trimmed) {
                                 Ok(payload) => {
                                     let req_id = format!("mcp_{}", Uuid::new_v4().simple());
                                     if is_sync_local_frame(&payload) {
                                         server
-                                            .handle_payload_with_request_id(
+                                            .handle_payload_serialized(
                                                 payload,
                                                 api_key.as_deref(),
                                                 Some(req_id.as_str()),
@@ -582,7 +593,7 @@ async fn dispatch_incoming<R: AsyncBufRead + Unpin>(
                                             async move {
                                                 let _permit = permit;
                                                 let output = server
-                                                    .handle_payload_with_request_id(
+                                                    .handle_payload_serialized(
                                                         payload,
                                                         api_key.as_deref(),
                                                         Some(req_id.as_str()),
@@ -598,21 +609,21 @@ async fn dispatch_incoming<R: AsyncBufRead + Unpin>(
                                         None
                                     }
                                 }
-                                Err(err) => Some(jsonrpc_error(
+                                Err(err) => Some(JsonRpcResponse::Dynamic(jsonrpc_error(
                                     Value::Null,
                                     JSONRPC_PARSE_ERROR,
                                     format!("Parse error: {err}"),
                                     None,
-                                )),
+                                ))),
                             }
                         }
                     }
-                    Err(err) => Some(jsonrpc_error(
+                    Err(err) => Some(JsonRpcResponse::Dynamic(jsonrpc_error(
                         Value::Null,
                         JSONRPC_PARSE_ERROR,
                         format!("Invalid UTF-8 in JSON-RPC message: {err}"),
                         None,
-                    )),
+                    ))),
                 },
             };
 
@@ -646,7 +657,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let max_line_bytes = max_line_bytes.max(1);
-    let (out_tx, out_rx) = mpsc::channel::<Value>(STDIO_OUTBOUND_QUEUE_CAPACITY);
+    let (out_tx, out_rx) = mpsc::channel::<JsonRpcResponse>(STDIO_OUTBOUND_QUEUE_CAPACITY);
 
     let reader_fut = dispatch_incoming(server, api_key, reader, out_tx, max_line_bytes);
     let writer_fut = write_responses(writer, out_rx);

@@ -16,12 +16,14 @@ use tracing::instrument::WithSubscriber as _;
 use uuid::Uuid;
 
 use crate::api_client::ApiClient;
-use crate::mcp::prompts::{PromptDispatchError, cached_prompts_list_result, get_prompt};
+use crate::mcp::prompts::{
+    PromptDispatchError, cached_prompts_list_json, get_prompt,
+};
 use crate::mcp::resources::{
-    ResourceDispatchError, cached_resource_templates_list_result, cached_resources_list_result,
+    ResourceDispatchError, cached_resource_templates_list_json, cached_resources_list_json,
     read_resource,
 };
-use crate::mcp::tools::{ToolDispatchError, cached_tools_list_result, execute_tool};
+use crate::mcp::tools::{ToolDispatchError, cached_tools_list_json, execute_tool};
 use crate::metrics::{JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, Metrics, ToolMetric};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -57,6 +59,161 @@ pub struct McpServer {
     metrics: Arc<Metrics>,
     batch_semaphore: Arc<Semaphore>,
     max_batch_response_bytes: usize,
+}
+
+const STATIC_OK_PREFIX: &[u8] = br#"{"id":"#;
+const STATIC_OK_MID: &[u8] = br#","jsonrpc":"2.0","result":"#;
+const STATIC_OK_SUFFIX: &[u8] = b"}";
+const STATIC_OK_FIXED_BYTES: usize =
+    STATIC_OK_PREFIX.len() + STATIC_OK_MID.len() + STATIC_OK_SUFFIX.len();
+const STATIC_EMPTY_OBJECT_JSON: &[u8] = b"{}";
+
+/// A JSON-RPC 2.0 response payload that serves static MCP catalogs (`initialize`, `ping`,
+/// `tools/list`, `prompts/list`, `resources/list`, `resources/templates/list`) from
+/// pre-serialized static JSON bytes without per-request `Value` deep-cloning or re-serialization.
+#[derive(Debug, Clone)]
+pub enum JsonRpcResponse {
+    /// Dynamic JSON value (e.g. `tools/call`, `prompts/get`, `resources/read`, errors).
+    Dynamic(Value),
+    /// Pre-serialized static `result` JSON bytes paired with the request `id`.
+    StaticOk {
+        id: Value,
+        result_json: &'static [u8],
+    },
+    /// Batch array of JSON-RPC responses (may freely mix `StaticOk` and `Dynamic` items).
+    Batch(Vec<JsonRpcResponse>),
+}
+
+impl JsonRpcResponse {
+    /// Estimated serialized byte length for single-allocation output buffer sizing.
+    pub fn estimated_json_bytes(&self) -> usize {
+        match self {
+            Self::Dynamic(_) => 128,
+            Self::StaticOk { id, result_json } => {
+                let id_est = match id {
+                    Value::String(s) => s.len().saturating_add(2),
+                    _ => 16,
+                };
+                STATIC_OK_FIXED_BYTES
+                    .saturating_add(result_json.len())
+                    .saturating_add(id_est)
+            }
+            Self::Batch(items) => items.iter().fold(
+                2usize.saturating_add(items.len().saturating_sub(1)),
+                |acc, item| acc.saturating_add(item.estimated_json_bytes()),
+            ),
+        }
+    }
+
+    /// Append the exact compact JSON-RPC 2.0 wire representation to `out`.
+    /// Byte-equivalent to `serde_json::to_writer(out, &self.into_value())`.
+    pub fn write_json_to(&self, out: &mut Vec<u8>) -> serde_json::Result<()> {
+        match self {
+            Self::Dynamic(val) => serde_json::to_writer(out, val),
+            Self::StaticOk { id, result_json } => {
+                out.extend_from_slice(STATIC_OK_PREFIX);
+                serde_json::to_writer(&mut *out, id)?;
+                out.extend_from_slice(STATIC_OK_MID);
+                out.extend_from_slice(result_json);
+                out.extend_from_slice(STATIC_OK_SUFFIX);
+                Ok(())
+            }
+            Self::Batch(items) => {
+                out.push(b'[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(b',');
+                    }
+                    item.write_json_to(out)?;
+                }
+                out.push(b']');
+                Ok(())
+            }
+        }
+    }
+
+    /// Serialize directly to compact JSON bytes without cloning static catalogs.
+    pub fn to_json_vec(&self) -> serde_json::Result<Vec<u8>> {
+        match self {
+            Self::Dynamic(val) => serde_json::to_vec(val),
+            Self::StaticOk { .. } | Self::Batch(_) => {
+                let mut buf = Vec::with_capacity(self.estimated_json_bytes());
+                self.write_json_to(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
+
+    /// Measure the exact serialized JSON byte length without allocating an output buffer,
+    /// returning `None` immediately once `limit` bytes would be exceeded.
+    pub fn measure_bytes_bounded(&self, limit: usize) -> Option<usize> {
+        match self {
+            Self::Dynamic(val) => measure_json_bytes_bounded(val, limit),
+            Self::StaticOk { id, result_json } => {
+                let base = STATIC_OK_FIXED_BYTES.checked_add(result_json.len())?;
+                if base > limit {
+                    return None;
+                }
+                let id_bytes = measure_json_bytes_bounded(id, limit - base)?;
+                base.checked_add(id_bytes)
+            }
+            Self::Batch(items) => {
+                if limit < 2 {
+                    return None;
+                }
+                let mut total = 2usize;
+                for (idx, item) in items.iter().enumerate() {
+                    let sep = usize::from(idx > 0);
+                    let rem = limit.checked_sub(total.checked_add(sep)?)?;
+                    let item_bytes = item.measure_bytes_bounded(rem)?;
+                    total = total.checked_add(sep)?.checked_add(item_bytes)?;
+                }
+                Some(total)
+            }
+        }
+    }
+
+    /// Materialize a `serde_json::Value` tree (used by `DispatchOutput` callers and tests).
+    pub fn into_value(self) -> Value {
+        match self {
+            Self::Dynamic(val) => val,
+            Self::StaticOk { id, result_json } => {
+                let result: Value = serde_json::from_slice(result_json)
+                    .expect("pre-serialized static MCP catalog must be valid JSON");
+                jsonrpc_ok(id, result)
+            }
+            Self::Batch(items) => Value::Array(items.into_iter().map(Self::into_value).collect()),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SerializedDispatchOutput {
+    /// Pre-serialized or dynamic JSON response to send back, or `None` for notifications.
+    pub response: Option<JsonRpcResponse>,
+    /// True when the payload contained an `initialize` request (used by Streamable HTTP to assign a session ID).
+    pub initialized: bool,
+    /// True when an upstream Dacrel gateway call rejected the caller's Bearer token with HTTP 401.
+    pub upstream_unauthorized: bool,
+    /// Closed-enum JSON-RPC method label for structured logging.
+    pub rpc_method: &'static str,
+    /// Closed-enum tool label when `tools/call` was invoked.
+    pub tool_name: &'static str,
+    /// Closed-enum outcome label for structured logging.
+    pub outcome: &'static str,
+}
+
+impl SerializedDispatchOutput {
+    pub fn into_dispatch_output(self) -> DispatchOutput {
+        DispatchOutput {
+            response: self.response.map(JsonRpcResponse::into_value),
+            initialized: self.initialized,
+            upstream_unauthorized: self.upstream_unauthorized,
+            rpc_method: self.rpc_method,
+            tool_name: self.tool_name,
+            outcome: self.outcome,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -154,13 +311,13 @@ impl McpServer {
         &self.metrics
     }
 
-    fn notification_output(&self) -> DispatchOutput {
+    fn notification_output(&self) -> SerializedDispatchOutput {
         self.metrics.record_jsonrpc_request(
             JsonRpcMethod::Notification,
             ToolMetric::None,
             JsonRpcOutcome::Ok,
         );
-        DispatchOutput {
+        SerializedDispatchOutput {
             response: None,
             initialized: false,
             upstream_unauthorized: false,
@@ -170,11 +327,34 @@ impl McpServer {
         }
     }
 
-    fn ok_output(&self, method: JsonRpcMethod, id: Value, result: Value) -> DispatchOutput {
+    fn ok_output(
+        &self,
+        method: JsonRpcMethod,
+        id: Value,
+        result: Value,
+    ) -> SerializedDispatchOutput {
         self.metrics
             .record_jsonrpc_request(method, ToolMetric::None, JsonRpcOutcome::Ok);
-        DispatchOutput {
-            response: Some(jsonrpc_ok(id, result)),
+        SerializedDispatchOutput {
+            response: Some(JsonRpcResponse::Dynamic(jsonrpc_ok(id, result))),
+            initialized: false,
+            upstream_unauthorized: false,
+            rpc_method: method.as_str(),
+            tool_name: ToolMetric::None.as_str(),
+            outcome: JsonRpcOutcome::Ok.as_str(),
+        }
+    }
+
+    fn ok_static_output(
+        &self,
+        method: JsonRpcMethod,
+        id: Value,
+        result_json: &'static [u8],
+    ) -> SerializedDispatchOutput {
+        self.metrics
+            .record_jsonrpc_request(method, ToolMetric::None, JsonRpcOutcome::Ok);
+        SerializedDispatchOutput {
+            response: Some(JsonRpcResponse::StaticOk { id, result_json }),
             initialized: false,
             upstream_unauthorized: false,
             rpc_method: method.as_str(),
@@ -191,7 +371,7 @@ impl McpServer {
         id: Value,
         message: impl Into<String>,
         data: Option<Value>,
-    ) -> DispatchOutput {
+    ) -> SerializedDispatchOutput {
         let code = match err_kind {
             JsonRpcErrorKind::ParseError => JSONRPC_PARSE_ERROR,
             JsonRpcErrorKind::InvalidRequest => JSONRPC_INVALID_REQUEST,
@@ -210,8 +390,10 @@ impl McpServer {
         };
         self.metrics.record_jsonrpc_request(method, tool, outcome);
         self.metrics.record_jsonrpc_error(method, tool, err_kind);
-        DispatchOutput {
-            response: Some(jsonrpc_error(id, code, message, data)),
+        SerializedDispatchOutput {
+            response: Some(JsonRpcResponse::Dynamic(jsonrpc_error(
+                id, code, message, data,
+            ))),
             initialized: false,
             upstream_unauthorized,
             rpc_method: method.as_str(),
@@ -237,6 +419,20 @@ impl McpServer {
         bearer_token: Option<&str>,
         request_id: Option<&str>,
     ) -> DispatchOutput {
+        self.handle_payload_serialized(payload, bearer_token, request_id)
+            .await
+            .into_dispatch_output()
+    }
+
+    /// Dispatch a parsed JSON-RPC 2.0 payload returning a wire-ready [`JsonRpcResponse`] that
+    /// serves static MCP catalogs (`initialize`, `ping`, `tools/list`, `prompts/list`,
+    /// `resources/list`, `resources/templates/list`) without deep-cloning or re-serializing.
+    pub async fn handle_payload_serialized(
+        &self,
+        payload: Value,
+        bearer_token: Option<&str>,
+        request_id: Option<&str>,
+    ) -> SerializedDispatchOutput {
         match payload {
             Value::Array(items) => {
                 if items.is_empty() {
@@ -264,7 +460,7 @@ impl McpServer {
                     );
                 }
 
-                let ordered_outputs: Vec<DispatchOutput> = if items.len() == 1 {
+                let ordered_outputs: Vec<SerializedDispatchOutput> = if items.len() == 1 {
                     let item = items.into_iter().next().expect("non-empty batch");
                     let out = self
                         .handle_single_message(item, bearer_token, request_id)
@@ -273,7 +469,7 @@ impl McpServer {
                         && !out.upstream_unauthorized
                     {
                         let budget = self.max_batch_response_bytes.saturating_sub(2);
-                        if measure_json_bytes_bounded(resp, budget).is_none() {
+                        if resp.measure_bytes_bounded(budget).is_none() {
                             return self.rpc_err_output(
                                 JsonRpcMethod::Batch,
                                 ToolMetric::None,
@@ -362,7 +558,7 @@ impl McpServer {
                         );
                     }
 
-                    let mut slots: Vec<Option<DispatchOutput>> = vec![None; total];
+                    let mut slots: Vec<Option<SerializedDispatchOutput>> = vec![None; total];
                     // Account for outer JSON array brackets `[` and `]`.
                     let mut cumulative_bytes: usize = 2;
                     let mut response_count: usize = 0;
@@ -376,8 +572,7 @@ impl McpServer {
                                     let remaining = self
                                         .max_batch_response_bytes
                                         .saturating_sub(cumulative_bytes.saturating_add(sep_bytes));
-                                    let Some(item_bytes) =
-                                        measure_json_bytes_bounded(resp, remaining)
+                                    let Some(item_bytes) = resp.measure_bytes_bounded(remaining)
                                     else {
                                         batch_aborted.store(true, Ordering::Release);
                                         join_set.abort_all();
@@ -433,13 +628,13 @@ impl McpServer {
                             if slot.is_none()
                                 && let Some(id) = expected_ids[idx].clone()
                             {
-                                *slot = Some(DispatchOutput {
-                                    response: Some(jsonrpc_error(
+                                *slot = Some(SerializedDispatchOutput {
+                                    response: Some(JsonRpcResponse::Dynamic(jsonrpc_error(
                                         id,
                                         JSONRPC_INTERNAL_ERROR,
                                         "Batch aborted: authentication failed (HTTP 401). Check DACREL_API_KEY or re-authenticate.",
                                         None,
-                                    )),
+                                    ))),
                                     initialized: false,
                                     upstream_unauthorized: true,
                                     rpc_method: JsonRpcMethod::Batch.as_str(),
@@ -474,7 +669,7 @@ impl McpServer {
                 let response = if responses.is_empty() {
                     None
                 } else {
-                    Some(Value::Array(responses))
+                    Some(JsonRpcResponse::Batch(responses))
                 };
                 let outcome = if upstream_unauthorized {
                     JsonRpcOutcome::Unauthorized
@@ -483,7 +678,7 @@ impl McpServer {
                 } else {
                     JsonRpcOutcome::Ok
                 };
-                DispatchOutput {
+                SerializedDispatchOutput {
                     response,
                     initialized,
                     upstream_unauthorized,
@@ -504,7 +699,7 @@ impl McpServer {
         raw: Value,
         bearer_token: Option<&str>,
         request_id: Option<&str>,
-    ) -> DispatchOutput {
+    ) -> SerializedDispatchOutput {
         // Ignore JSON-RPC responses sent by clients (no "method" field, has "result" or "error").
         if let Some(obj) = raw.as_object()
             && !obj.contains_key("method")
@@ -585,13 +780,13 @@ impl McpServer {
                     }
                 };
                 let negotiated = negotiate_protocol_version(requested_version);
-                let result = cached_initialize_result(negotiated).clone();
-                let mut out = self.ok_output(method_metric, id, result);
+                let mut out =
+                    self.ok_static_output(method_metric, id, cached_initialize_json(negotiated));
                 out.initialized = true;
                 out
             }
-            "ping" => self.ok_output(method_metric, id, Value::Object(Map::new())),
-            "tools/list" => self.ok_output(method_metric, id, cached_tools_list_result().clone()),
+            "ping" => self.ok_static_output(method_metric, id, STATIC_EMPTY_OBJECT_JSON),
+            "tools/list" => self.ok_static_output(method_metric, id, cached_tools_list_json()),
             "tools/call" => {
                 let call_params: CallToolParams = match serde_json::from_value(req.params) {
                     Ok(p) => p,
@@ -652,8 +847,8 @@ impl McpServer {
                         }
                         result_map.insert("isError".to_string(), Value::Bool(tool_res.is_error));
                         let result = Value::Object(result_map);
-                        DispatchOutput {
-                            response: Some(jsonrpc_ok(id, result)),
+                        SerializedDispatchOutput {
+                            response: Some(JsonRpcResponse::Dynamic(jsonrpc_ok(id, result))),
                             initialized: false,
                             upstream_unauthorized: tool_res.is_unauthorized,
                             rpc_method: method_metric.as_str(),
@@ -682,7 +877,7 @@ impl McpServer {
                 }
             }
             "prompts/list" => {
-                self.ok_output(method_metric, id, cached_prompts_list_result().clone())
+                self.ok_static_output(method_metric, id, cached_prompts_list_json())
             }
             "prompts/get" => {
                 let prompt_params: GetPromptParams = match serde_json::from_value(req.params) {
@@ -722,13 +917,11 @@ impl McpServer {
                 }
             }
             "resources/list" => {
-                self.ok_output(method_metric, id, cached_resources_list_result().clone())
+                self.ok_static_output(method_metric, id, cached_resources_list_json())
             }
-            "resources/templates/list" => self.ok_output(
-                method_metric,
-                id,
-                cached_resource_templates_list_result().clone(),
-            ),
+            "resources/templates/list" => {
+                self.ok_static_output(method_metric, id, cached_resource_templates_list_json())
+            }
             "resources/read" => {
                 let read_params: ReadResourceParams = match serde_json::from_value(req.params) {
                     Ok(p) => p,
@@ -902,6 +1095,25 @@ fn cached_initialize_result(negotiated: &'static str) -> &'static Value {
     }
 }
 
+fn cached_initialize_json(negotiated: &'static str) -> &'static [u8] {
+    static INIT_2025_11_25: OnceLock<Box<[u8]>> = OnceLock::new();
+    static INIT_2025_06_18: OnceLock<Box<[u8]>> = OnceLock::new();
+    static INIT_2025_03_26: OnceLock<Box<[u8]>> = OnceLock::new();
+    static INIT_2024_11_05: OnceLock<Box<[u8]>> = OnceLock::new();
+    let serialize = |version: &'static str| {
+        serde_json::to_vec(cached_initialize_result(version))
+            .expect("initialize result must serialize to JSON")
+            .into_boxed_slice()
+    };
+    match negotiated {
+        "2025-11-25" => INIT_2025_11_25.get_or_init(|| serialize("2025-11-25")),
+        "2025-06-18" => INIT_2025_06_18.get_or_init(|| serialize("2025-06-18")),
+        "2025-03-26" => INIT_2025_03_26.get_or_init(|| serialize("2025-03-26")),
+        "2024-11-05" => INIT_2024_11_05.get_or_init(|| serialize("2024-11-05")),
+        _ => INIT_2025_11_25.get_or_init(|| serialize(PROTOCOL_VERSION)),
+    }
+}
+
 /// Construct a JSON-RPC 2.0 success envelope moving `id` and `result` by value (zero deep clone).
 pub fn jsonrpc_ok(id: Value, result: Value) -> Value {
     let mut map = Map::with_capacity(3);
@@ -935,6 +1147,11 @@ pub fn jsonrpc_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::prompts::cached_prompts_list_result;
+    use crate::mcp::resources::{
+        cached_resource_templates_list_result, cached_resources_list_result,
+    };
+    use crate::mcp::tools::cached_tools_list_result;
 
     #[test]
     fn jsonrpc_ok_and_error_move_values_without_cloning_and_preserve_wire_shape() {
@@ -1082,5 +1299,220 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(num_id.id, Some(json!(7)));
+    }
+
+    #[tokio::test]
+    async fn pre_serialized_static_catalogs_are_byte_identical_to_value_serialization() {
+        let client = ApiClient::new("http://127.0.0.1:1", std::time::Duration::from_secs(1))
+            .expect("client");
+        let server = McpServer::new(client);
+
+        let ids = [
+            json!(1),
+            json!(0),
+            json!(-42),
+            json!(1.5),
+            json!("req-1"),
+            json!("escaped\"quote\\slash\nnewline"),
+        ];
+
+        for version in SUPPORTED_PROTOCOL_VERSIONS {
+            for id in &ids {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "initialize",
+                    "params": { "protocolVersion": version }
+                });
+                let out = server.handle_payload_serialized(req, None, None).await;
+                assert!(out.initialized);
+                let resp = out.response.expect("initialize response");
+                assert!(matches!(resp, JsonRpcResponse::StaticOk { .. }));
+                let expected = serde_json::to_vec(&jsonrpc_ok(
+                    id.clone(),
+                    cached_initialize_result(version).clone(),
+                ))
+                .unwrap();
+                let actual = resp.to_json_vec().unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "initialize({version}) wire bytes must match legacy Value serialization"
+                );
+                assert_eq!(resp.measure_bytes_bounded(expected.len()), Some(expected.len()));
+                assert_eq!(
+                    resp.measure_bytes_bounded(expected.len().saturating_sub(1)),
+                    None
+                );
+            }
+        }
+
+        let static_cases: [(&str, &Value); 5] = [
+            ("ping", &json!({})),
+            ("tools/list", cached_tools_list_result()),
+            ("prompts/list", cached_prompts_list_result()),
+            ("resources/list", cached_resources_list_result()),
+            (
+                "resources/templates/list",
+                cached_resource_templates_list_result(),
+            ),
+        ];
+
+        for (method, expected_result) in static_cases {
+            for id in &ids {
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": method
+                });
+                let out = server.handle_payload_serialized(req, None, None).await;
+                let resp = out.response.expect("static response");
+                assert!(
+                    matches!(resp, JsonRpcResponse::StaticOk { .. }),
+                    "{method} must take zero-clone StaticOk path"
+                );
+                let expected =
+                    serde_json::to_vec(&jsonrpc_ok(id.clone(), expected_result.clone())).unwrap();
+                let actual = resp.to_json_vec().unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "{method} wire bytes must match legacy Value serialization"
+                );
+                assert_eq!(resp.measure_bytes_bounded(expected.len()), Some(expected.len()));
+                assert_eq!(
+                    resp.measure_bytes_bounded(expected.len().saturating_sub(1)),
+                    None
+                );
+            }
+        }
+
+        // Mixed batch combining static catalogs, dynamic error, and a notification.
+        let batch_req = json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25" } },
+            { "jsonrpc": "2.0", "method": "notifications/initialized" },
+            { "jsonrpc": "2.0", "id": "t", "method": "tools/list" },
+            { "jsonrpc": "2.0", "id": 3, "method": "prompts/list" },
+            { "jsonrpc": "2.0", "id": 4, "method": "resources/list" },
+            { "jsonrpc": "2.0", "id": 5, "method": "resources/templates/list" },
+            { "jsonrpc": "2.0", "id": 6, "method": "unknown/method" }
+        ]);
+        let serialized_out = server
+            .handle_payload_serialized(batch_req.clone(), None, None)
+            .await;
+        let value_out = server.handle_payload(batch_req, None).await;
+        let expected_batch = serde_json::to_vec(&value_out.response.unwrap()).unwrap();
+        let actual_batch = serialized_out.response.unwrap().to_json_vec().unwrap();
+        assert_eq!(
+            actual_batch, expected_batch,
+            "mixed JSON-RPC batch wire bytes must be 100% byte-equivalent"
+        );
+    }
+
+    #[test]
+    #[ignore = "manual paired release microbench (--release -- --ignored --nocapture)"]
+    fn bench_static_catalog_zero_clone_paired() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let cases: [(&str, &Value, &'static [u8], usize); 5] = [
+            (
+                "tools/list",
+                cached_tools_list_result(),
+                cached_tools_list_json(),
+                5_000,
+            ),
+            (
+                "initialize",
+                cached_initialize_result(PROTOCOL_VERSION),
+                cached_initialize_json(PROTOCOL_VERSION),
+                20_000,
+            ),
+            (
+                "prompts/list",
+                cached_prompts_list_result(),
+                cached_prompts_list_json(),
+                20_000,
+            ),
+            (
+                "resources/list",
+                cached_resources_list_result(),
+                cached_resources_list_json(),
+                20_000,
+            ),
+            (
+                "resources/templates/list",
+                cached_resource_templates_list_result(),
+                cached_resource_templates_list_json(),
+                20_000,
+            ),
+        ];
+
+        for (name, cached_val, cached_json, iters) in cases {
+            let id = json!(42);
+            // Warm up both paths and confirm byte parity before timing.
+            let legacy_bytes =
+                serde_json::to_vec(&jsonrpc_ok(id.clone(), cached_val.clone())).unwrap();
+            let static_bytes = JsonRpcResponse::StaticOk {
+                id: id.clone(),
+                result_json: cached_json,
+            }
+            .to_json_vec()
+            .unwrap();
+            assert_eq!(legacy_bytes, static_bytes);
+
+            let mut legacy_ns_samples = Vec::with_capacity(5);
+            let mut static_ns_samples = Vec::with_capacity(5);
+            for round in 0..5 {
+                let run_legacy = || {
+                    let t0 = Instant::now();
+                    let mut total_bytes = 0usize;
+                    for i in 0..iters {
+                        let out = serde_json::to_vec(&jsonrpc_ok(
+                            Value::from(i as u64),
+                            black_box(cached_val).clone(),
+                        ))
+                        .unwrap();
+                        total_bytes = total_bytes.wrapping_add(black_box(out).len());
+                    }
+                    black_box(total_bytes);
+                    t0.elapsed().as_nanos() as f64 / iters as f64
+                };
+                let run_static = || {
+                    let t0 = Instant::now();
+                    let mut total_bytes = 0usize;
+                    for i in 0..iters {
+                        let out = JsonRpcResponse::StaticOk {
+                            id: Value::from(i as u64),
+                            result_json: black_box(cached_json),
+                        }
+                        .to_json_vec()
+                        .unwrap();
+                        total_bytes = total_bytes.wrapping_add(black_box(out).len());
+                    }
+                    black_box(total_bytes);
+                    t0.elapsed().as_nanos() as f64 / iters as f64
+                };
+                // Alternate A/B vs B/A order across paired rounds to cancel drift.
+                if round % 2 == 0 {
+                    legacy_ns_samples.push(run_legacy());
+                    static_ns_samples.push(run_static());
+                } else {
+                    static_ns_samples.push(run_static());
+                    legacy_ns_samples.push(run_legacy());
+                }
+            }
+            legacy_ns_samples.sort_by(|a, b| a.total_cmp(b));
+            static_ns_samples.sort_by(|a, b| a.total_cmp(b));
+            let legacy_med = legacy_ns_samples[2];
+            let static_med = static_ns_samples[2];
+            let speedup = legacy_med / static_med.max(1e-9);
+            println!(
+                "paired_bench {name}: bytes={} legacy_med={legacy_med:.1}ns/op static_med={static_med:.1}ns/op speedup={speedup:.2}x",
+                static_bytes.len()
+            );
+            assert!(
+                static_med < legacy_med,
+                "expected static pre-serialized path to beat legacy clone+serialize for {name}"
+            );
+        }
     }
 }

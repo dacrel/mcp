@@ -679,6 +679,7 @@ impl ApiClient {
         let timeout = timeout.max(Duration::from_millis(1));
         let connect_timeout = timeout.min(DEFAULT_CONNECT_TIMEOUT);
         let http = Client::builder()
+            .tcp_nodelay(true)
             .connect_timeout(connect_timeout)
             .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())

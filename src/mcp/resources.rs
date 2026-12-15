@@ -22,10 +22,28 @@ pub fn cached_resources_list_result() -> &'static Value {
     RESOURCES_LIST_RESULT.get_or_init(|| json!({ "resources": list_resource_definitions() }))
 }
 
+pub fn cached_resources_list_json() -> &'static [u8] {
+    static RESOURCES_LIST_JSON: OnceLock<Box<[u8]>> = OnceLock::new();
+    RESOURCES_LIST_JSON.get_or_init(|| {
+        serde_json::to_vec(cached_resources_list_result())
+            .expect("resources/list result must serialize to JSON")
+            .into_boxed_slice()
+    })
+}
+
 pub fn cached_resource_templates_list_result() -> &'static Value {
     static RESOURCE_TEMPLATES_LIST_RESULT: OnceLock<Value> = OnceLock::new();
     RESOURCE_TEMPLATES_LIST_RESULT
         .get_or_init(|| json!({ "resourceTemplates": list_resource_template_definitions() }))
+}
+
+pub fn cached_resource_templates_list_json() -> &'static [u8] {
+    static RESOURCE_TEMPLATES_LIST_JSON: OnceLock<Box<[u8]>> = OnceLock::new();
+    RESOURCE_TEMPLATES_LIST_JSON.get_or_init(|| {
+        serde_json::to_vec(cached_resource_templates_list_result())
+            .expect("resources/templates/list result must serialize to JSON")
+            .into_boxed_slice()
+    })
 }
 
 pub fn list_resource_template_definitions() -> Vec<Value> {

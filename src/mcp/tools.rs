@@ -75,6 +75,15 @@ pub fn cached_tools_list_result() -> &'static Value {
     TOOLS_LIST_RESULT.get_or_init(|| json!({ "tools": list_tool_definitions() }))
 }
 
+pub fn cached_tools_list_json() -> &'static [u8] {
+    static TOOLS_LIST_JSON: OnceLock<Box<[u8]>> = OnceLock::new();
+    TOOLS_LIST_JSON.get_or_init(|| {
+        serde_json::to_vec(cached_tools_list_result())
+            .expect("tools/list result must serialize to JSON")
+            .into_boxed_slice()
+    })
+}
+
 pub fn list_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -2638,104 +2647,48 @@ fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata
     out
 }
 
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct QpcDispositifView {
-    decision_number: Option<String>,
-    overall_outcome: Option<String>,
-    has_deferred_abrogation: Option<bool>,
-    deferred_abrogation_date: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct AuthoritySummaryView {
-    jurisdiction_level: Option<String>,
-    formation: Option<String>,
-    publication_tier: Option<String>,
-    solution: Option<String>,
-    is_plenary_court: Option<bool>,
-    is_published_landmark: Option<bool>,
-    qpc_dispositif: Option<QpcDispositifView>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct AppellateReviewEntryView {
-    doc_id: Option<String>,
-    source: Option<String>,
-    title: Option<String>,
-    decision_date: Option<String>,
-    formation: Option<String>,
-    publication_tier: Option<String>,
-    outcome: Option<String>,
-    outcome_source: Option<String>,
-    raw_solution: Option<String>,
-    match_method: Option<String>,
-    is_plenary_court: Option<bool>,
-    is_published_landmark: Option<bool>,
-    alternate_doc_ids: Option<Vec<String>>,
-    official_url: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct HigherCourtCitationView {
-    doc_id: Option<String>,
-    source: Option<String>,
-    title: Option<String>,
-    decision_date: Option<String>,
-    formation: Option<String>,
-    publication_tier: Option<String>,
-    raw_solution: Option<String>,
-    official_url: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct AppellateReviewSummaryView {
-    status: Option<String>,
-    total_higher_court_citers: Option<u64>,
-    reviews: Option<Vec<AppellateReviewEntryView>>,
-    higher_court_citations: Option<Vec<HigherCourtCitationView>>,
-}
-
-#[inline]
-fn clean_opt_str(val: Option<&str>) -> Option<&str> {
-    val.map(str::trim).filter(|s| !s.is_empty())
-}
-
 fn format_authority_summary(auth: &serde_json::Map<String, Value>) -> Option<String> {
-    let view: AuthoritySummaryView = serde_json::from_value(Value::Object(auth.clone())).ok()?;
     let mut parts: Vec<String> = Vec::new();
-    if let Some(level) = clean_opt_str(view.jurisdiction_level.as_deref()) {
+    if let Some(level) = str_field(auth, "jurisdiction_level") {
         parts.push(level.to_string());
     }
-    if let Some(formation) = clean_opt_str(view.formation.as_deref()) {
+    if let Some(formation) = str_field(auth, "formation") {
         parts.push(format!("formation: {formation}"));
     }
-    if let Some(tier) = clean_opt_str(view.publication_tier.as_deref()) {
+    if let Some(tier) = str_field(auth, "publication_tier") {
         parts.push(format!("tier: {tier}"));
     }
-    if let Some(sol) = clean_opt_str(view.solution.as_deref()) {
+    if let Some(sol) = str_field(auth, "solution") {
         parts.push(format!("solution: {sol}"));
     }
     let mut flags: Vec<&'static str> = Vec::new();
-    if view.is_plenary_court.unwrap_or(false) {
+    if auth
+        .get("is_plenary_court")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         flags.push("plenary");
     }
-    if view.is_published_landmark.unwrap_or(false) {
+    if auth
+        .get("is_published_landmark")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         flags.push("landmark");
     }
     if !flags.is_empty() {
         parts.push(format!("[{}]", flags.join(", ")));
     }
-    if let Some(ref qpc) = view.qpc_dispositif {
-        let dec = clean_opt_str(qpc.decision_number.as_deref()).unwrap_or("QPC");
+    if let Some(qpc) = auth.get("qpc_dispositif").and_then(Value::as_object) {
+        let dec = str_field(qpc, "decision_number").unwrap_or("QPC");
         let qpc_label = format_qpc_label(dec);
-        let outcome = clean_opt_str(qpc.overall_outcome.as_deref()).unwrap_or("unknown");
-        if qpc.has_deferred_abrogation.unwrap_or(false) {
-            if let Some(d_date) = clean_opt_str(qpc.deferred_abrogation_date.as_deref()) {
+        let outcome = str_field(qpc, "overall_outcome").unwrap_or("unknown");
+        if qpc
+            .get("has_deferred_abrogation")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            if let Some(d_date) = str_field(qpc, "deferred_abrogation_date") {
                 parts.push(format!(
                     "{qpc_label}: {outcome} (deferred abrogation: {d_date})"
                 ));
@@ -2754,14 +2707,21 @@ fn format_authority_summary(auth: &serde_json::Map<String, Value>) -> Option<Str
 }
 
 fn format_appellate_review_section(out: &mut String, app: &serde_json::Map<String, Value>) {
-    let Ok(view) = serde_json::from_value::<AppellateReviewSummaryView>(Value::Object(app.clone()))
-    else {
-        return;
-    };
-    let status = clean_opt_str(view.status.as_deref()).unwrap_or("unknown");
-    let total_higher = view.total_higher_court_citers.unwrap_or(0);
-    let reviews = view.reviews.unwrap_or_default();
-    let higher_citations = view.higher_court_citations.unwrap_or_default();
+    let status = str_field(app, "status").unwrap_or("unknown");
+    let total_higher = app
+        .get("total_higher_court_citers")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let reviews = app
+        .get("reviews")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let higher_citations = app
+        .get("higher_court_citations")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
 
     if status == "no_recorded_review" {
         let _ = writeln!(
@@ -2776,18 +2736,21 @@ fn format_appellate_review_section(out: &mut String, app: &serde_json::Map<Strin
         );
     }
 
-    for entry in reviews.iter().take(10) {
-        let did = clean_opt_str(entry.doc_id.as_deref()).unwrap_or("(unknown)");
-        let outcome = clean_opt_str(entry.outcome.as_deref()).unwrap_or("unknown");
-        let match_method = clean_opt_str(entry.match_method.as_deref()).unwrap_or("unknown");
+    for entry_val in reviews.iter().take(10) {
+        let Some(entry) = entry_val.as_object() else {
+            continue;
+        };
+        let did = str_field(entry, "doc_id").unwrap_or("(unknown)");
+        let outcome = str_field(entry, "outcome").unwrap_or("unknown");
+        let match_method = str_field(entry, "match_method").unwrap_or("unknown");
         let mut meta_parts: Vec<&str> = Vec::new();
-        if let Some(src) = clean_opt_str(entry.source.as_deref()) {
+        if let Some(src) = str_field(entry, "source") {
             meta_parts.push(src);
         }
-        if let Some(d) = clean_opt_str(entry.decision_date.as_deref()) {
+        if let Some(d) = str_field(entry, "decision_date") {
             meta_parts.push(d);
         }
-        if let Some(f) = clean_opt_str(entry.formation.as_deref()) {
+        if let Some(f) = str_field(entry, "formation") {
             meta_parts.push(f);
         }
         let _ = write!(out, "  - Verified appellate review: {did}");
@@ -2795,29 +2758,37 @@ fn format_appellate_review_section(out: &mut String, app: &serde_json::Map<Strin
             let _ = write!(out, " ({})", meta_parts.join(", "));
         }
         let _ = write!(out, ": outcome={outcome}");
-        if let Some(raw) = clean_opt_str(entry.raw_solution.as_deref()) {
+        if let Some(raw) = str_field(entry, "raw_solution") {
             let _ = write!(out, " (raw: {raw})");
         }
         // "solution_label", "dispositif" (read from the decision's operative
         // part) or "unknown"; older gateways omit it.
-        if let Some(src) = clean_opt_str(entry.outcome_source.as_deref()) {
+        if let Some(src) = str_field(entry, "outcome_source") {
             let _ = write!(out, " [source: {src}]");
         }
         let _ = write!(out, " [match: {match_method}]");
         let mut flags: Vec<&'static str> = Vec::new();
-        if entry.is_plenary_court.unwrap_or(false) {
+        if entry
+            .get("is_plenary_court")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             flags.push("plenary");
         }
-        if entry.is_published_landmark.unwrap_or(false) {
+        if entry
+            .get("is_published_landmark")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             flags.push("landmark");
         }
         if !flags.is_empty() {
             let _ = write!(out, " [{}]", flags.join(", "));
         }
-        if let Some(ref alts) = entry.alternate_doc_ids {
+        if let Some(alts) = entry.get("alternate_doc_ids").and_then(Value::as_array) {
             let clean_alts: Vec<&str> = alts
                 .iter()
-                .map(String::as_str)
+                .filter_map(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -2825,25 +2796,28 @@ fn format_appellate_review_section(out: &mut String, app: &serde_json::Map<Strin
                 let _ = write!(out, " (mirrors: {})", clean_alts.join(", "));
             }
         }
-        if let Some(title) = clean_opt_str(entry.title.as_deref()) {
+        if let Some(title) = str_field(entry, "title") {
             let _ = write!(out, " — {title}");
         }
         out.push('\n');
     }
 
-    for cite in higher_citations.iter().take(5) {
-        let did = clean_opt_str(cite.doc_id.as_deref()).unwrap_or("(unknown)");
+    for cite_val in higher_citations.iter().take(5) {
+        let Some(cite) = cite_val.as_object() else {
+            continue;
+        };
+        let did = str_field(cite, "doc_id").unwrap_or("(unknown)");
         let mut meta_parts: Vec<String> = Vec::new();
-        if let Some(src) = clean_opt_str(cite.source.as_deref()) {
+        if let Some(src) = str_field(cite, "source") {
             meta_parts.push(src.to_string());
         }
-        if let Some(d) = clean_opt_str(cite.decision_date.as_deref()) {
+        if let Some(d) = str_field(cite, "decision_date") {
             meta_parts.push(d.to_string());
         }
-        if let Some(f) = clean_opt_str(cite.formation.as_deref()) {
+        if let Some(f) = str_field(cite, "formation") {
             meta_parts.push(f.to_string());
         }
-        if let Some(raw) = clean_opt_str(cite.raw_solution.as_deref()) {
+        if let Some(raw) = str_field(cite, "raw_solution") {
             meta_parts.push(format!("citer solution: {raw}"));
         }
         let _ = write!(
@@ -2853,7 +2827,7 @@ fn format_appellate_review_section(out: &mut String, app: &serde_json::Map<Strin
         if !meta_parts.is_empty() {
             let _ = write!(out, " ({})", meta_parts.join(", "));
         }
-        if let Some(title) = clean_opt_str(cite.title.as_deref()) {
+        if let Some(title) = str_field(cite, "title") {
             let _ = write!(out, " — {title}");
         }
         out.push('\n');

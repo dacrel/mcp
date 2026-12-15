@@ -20,6 +20,15 @@ pub fn cached_prompts_list_result() -> &'static Value {
     PROMPTS_LIST_RESULT.get_or_init(|| json!({ "prompts": list_prompt_definitions() }))
 }
 
+pub fn cached_prompts_list_json() -> &'static [u8] {
+    static PROMPTS_LIST_JSON: OnceLock<Box<[u8]>> = OnceLock::new();
+    PROMPTS_LIST_JSON.get_or_init(|| {
+        serde_json::to_vec(cached_prompts_list_result())
+            .expect("prompts/list result must serialize to JSON")
+            .into_boxed_slice()
+    })
+}
+
 pub fn list_prompt_definitions() -> Vec<Value> {
     vec![
         json!({
