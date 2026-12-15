@@ -571,6 +571,21 @@ async fn mock_documents_batch(
         let path = item.get("path").and_then(Value::as_str);
         let all = item.get("all").and_then(Value::as_bool).unwrap_or(false);
 
+        if source.eq_ignore_ascii_case("CCDOC") || source.eq_ignore_ascii_case("HUDOC") {
+            return (
+                StatusCode::FORBIDDEN,
+                [("x-request-id", "req_batch_403")],
+                Json(json!({
+                    "error": {
+                        "code": "source_forbidden",
+                        "message": format!("Dataset source {source} is not enabled in DACREL_PUBLIC_SOURCES."),
+                        "request_id": "req_batch_403"
+                    }
+                })),
+            )
+                .into_response();
+        }
+
         if id == "MISSING_ID" {
             results.push(json!({
                 "index": index,
@@ -6383,6 +6398,10 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
     assert!(instructions.contains("diff_versions"));
     assert!(instructions.contains("dacrel://doc/{source}/{id}"));
     assert!(instructions.contains("audit_legal_brief"));
+    assert!(instructions.contains("mode:\"hybrid\""));
+    assert!(instructions.contains("get_documents_batch"));
+    assert!(instructions.contains("never rely on snippets alone"));
+    assert!(instructions.contains("Cover all legal issues"));
 
     // 2. prompts/get audit_legal_brief
     let audit = server
@@ -10187,4 +10206,301 @@ async fn gateway_parity_verify_batch_fate_and_graph_snippets_end_to_end() {
         before,
         "out-of-bounds snippet_max_chars must be rejected locally before hitting upstream"
     );
+}
+
+#[tokio::test]
+async fn ergonomics_prefix_inference_fail_soft_batch_benign_date_and_hydration_nudge() {
+    let (api_url, mock_state) = start_mock_api().await;
+    let client = ApiClient::new(&api_url, Duration::from_secs(10)).unwrap();
+    let server = McpServer::new(client);
+
+    // 1. tools/list exposes mode="fast" default (with hybrid guidance) and snippet_max_chars=600 default.
+    let tools_resp = server
+        .handle_payload(
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+            None,
+        )
+        .await
+        .response
+        .unwrap();
+    let search_tool = tools_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "search_law")
+        .unwrap();
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["mode"]["default"],
+        "fast"
+    );
+    assert_eq!(
+        search_tool["inputSchema"]["properties"]["snippet_max_chars"]["default"],
+        600
+    );
+
+    // 2. search_law with include_contents omitted/false appends hydration footer; include_contents=true does not.
+    let unhydrated_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_law",
+                    "arguments": { "query": "article 1240 code civil" }
+                }
+            }),
+            Some("tok_ergo"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(unhydrated_resp["result"]["isError"], false);
+    let unhydrated_text = unhydrated_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        unhydrated_text.contains("Next step:") && unhydrated_text.contains("get_documents_batch"),
+        "{unhydrated_text}"
+    );
+    assert!(
+        mock_state
+            .last_request()
+            .unwrap()
+            .body
+            .unwrap()
+            .get("mode")
+            .is_none(),
+        "omitted mode must not silently rewrite documented default"
+    );
+
+    let hydrated_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_law",
+                    "arguments": { "query": "article 1240 code civil", "include_contents": true }
+                }
+            }),
+            Some("tok_ergo"),
+        )
+        .await
+        .response
+        .unwrap();
+    let hydrated_text = hydrated_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(!hydrated_text.contains("Next step:"), "{hydrated_text}");
+
+    // 3. get_document infers unambiguous prefixes and ignores benign date/as_of_date while preserving deny_unknown_fields.
+    for (bare, expected_canonical) in [
+        ("LEGIARTI000032041571", "LEGI:LEGIARTI000032041571"),
+        ("LEGITEXT000006070721", "LEGI:LEGITEXT000006070721"),
+        ("JORFARTI000012345678", "JORF:JORFARTI000012345678"),
+        ("JORFTEXT000012345678", "JORF:JORFTEXT000012345678"),
+        ("CETATEXT000012345678", "JADE:CETATEXT000012345678"),
+        ("KALIARTI000012345678", "KALI:KALIARTI000012345678"),
+        ("KALITEXT000012345678", "KALI:KALITEXT000012345678"),
+    ] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_document",
+                        "arguments": {
+                            "doc_id": bare,
+                            "date": "2025-01-15",
+                            "as_of_date": "2025-01-15"
+                        }
+                    }
+                }),
+                Some("tok_ergo"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{bare}: {resp}");
+        assert_eq!(
+            mock_state.last_request().unwrap().body.unwrap()["doc_id"],
+            expected_canonical
+        );
+    }
+
+    // Unknown fields alongside benign date still fail with -32602.
+    let count_before = mock_state.recorded.lock().unwrap().len();
+    let bogus_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_document",
+                    "arguments": {
+                        "doc_id": "LEGI:LEGIARTI000032041571",
+                        "date": "2025-01-15",
+                        "bogus": true
+                    }
+                }
+            }),
+            Some("tok_ergo"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(bogus_resp["error"]["code"], -32602);
+
+    // Bare JURITEXT returns actionable CASS/INCA hint locally.
+    let juritext_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_document",
+                    "arguments": { "doc_id": "JURITEXT000045678901" }
+                }
+            }),
+            Some("tok_ergo"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(juritext_resp["error"]["code"], -32602);
+    assert!(
+        juritext_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Use CASS:JURITEXT... or INCA:JURITEXT...")
+    );
+    assert_eq!(mock_state.recorded.lock().unwrap().len(), count_before);
+
+    // 4. get_documents_batch fail-soft per-item for non-restricted malformed IDs alongside valid/inferred items,
+    //    reassembling in original index order, and stripping benign date/as_of_date.
+    let batch_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_documents_batch",
+                    "arguments": {
+                        "date": "2025-01-15",
+                        "items": [
+                            { "doc_id": "LEGIARTI000032041571", "date": "2025-01-15" },
+                            { "doc_id": "JURITEXT000045678901" },
+                            { "doc_id": "CETATEXT000049999999", "as_of_date": "2025-01-15" },
+                            { "doc_id": "BAD_NO_COLON" }
+                        ]
+                    }
+                }
+            }),
+            Some("tok_ergo"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(batch_resp["result"]["isError"], false, "{batch_resp}");
+    let batch_text = batch_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        batch_text.contains("4 item(s): 2 ok, 0 not_found, 0 ambiguous, 2 error"),
+        "{batch_text}"
+    );
+    assert!(batch_text.contains("[#0] LEGI:LEGIARTI000032041571 — status: ok"));
+    assert!(batch_text.contains("[#1] JURITEXT000045678901 — status: error"));
+    assert!(batch_text.contains("Use CASS:JURITEXT... or INCA:JURITEXT..."));
+    assert!(batch_text.contains("[#2] JADE:CETATEXT000049999999 — status: ok"));
+    assert!(batch_text.contains("[#3] BAD_NO_COLON — status: error"));
+
+    let sent_batch_items = mock_state.last_request().unwrap().body.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(sent_batch_items.len(), 2);
+    assert_eq!(sent_batch_items[0]["doc_id"], "LEGI:LEGIARTI000032041571");
+    assert_eq!(sent_batch_items[1]["doc_id"], "JADE:CETATEXT000049999999");
+
+    let results = batch_resp["result"]["structuredContent"]["results"]
+        .as_array()
+        .unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["index"], 0);
+    assert_eq!(results[0]["status"], "ok");
+    assert_eq!(results[1]["index"], 1);
+    assert_eq!(results[1]["status"], "error");
+    assert_eq!(results[2]["index"], 2);
+    assert_eq!(results[2]["status"], "ok");
+    assert_eq!(results[3]["index"], 3);
+    assert_eq!(results[3]["status"], "error");
+
+    // 5. Restricted sources (CCDOC / HUDOC) remain strictly fail-closed in get_documents_batch!
+    let count_before_restricted = mock_state.recorded.lock().unwrap().len();
+    for malformed_restricted in [
+        json!({ "items": [{ "doc_id": "LEGI:LEGIARTI000032041571" }, { "doc_id": "HUDOC:" }] }),
+        json!({ "items": [{ "doc_id": "LEGI:LEGIARTI000032041571" }, { "source": "CCDOC" }] }),
+        json!({
+            "items": [
+                { "doc_id": "LEGI:LEGIARTI000032041571" },
+                { "doc_id": "CCDOC:1234" },
+                { "doc_id": "BAD_NO_COLON" }
+            ]
+        }),
+    ] {
+        let err = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 8,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_documents_batch",
+                        "arguments": malformed_restricted
+                    }
+                }),
+                Some("tok_ergo"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(err["error"]["code"], -32602, "{err}");
+    }
+    assert_eq!(
+        mock_state.recorded.lock().unwrap().len(),
+        count_before_restricted,
+        "malformed or mixed-restricted batch must fail closed before upstream call"
+    );
+
+    let batch_403 = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_documents_batch",
+                    "arguments": {
+                        "items": [
+                            { "doc_id": "LEGI:LEGIARTI000032041571" },
+                            { "doc_id": "HUDOC:001-123456" }
+                        ]
+                    }
+                }
+            }),
+            Some("tok_ergo"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(batch_403["result"]["isError"], true);
+    assert!(batch_403["result"].get("structuredContent").is_none());
+    let text_403 = batch_403["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text_403.contains("HTTP 403") && text_403.contains("HUDOC"), "{text_403}");
 }

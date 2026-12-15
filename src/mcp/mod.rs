@@ -1057,6 +1057,8 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     PROTOCOL_VERSION
 }
 
+pub const MCP_INSTRUCTIONS: &str = "35 official French/EU corpora (list_sources). Mandatory workflow: 1. Search with search_law before citing—use mode:\"hybrid\" for conceptual/multi-issue questions and \"fast\" for exact lookups (filter: date, decision_date_from/to, authority_level, cites, sources). 2. Hydrate decisive texts via get_documents_batch or dacrel://doc/{source}/{id}; never rely on snippets alone. 3. Cover all legal issues even if hits are partial; traverse with get_citations (per_source_limit, sort_by), cite-check with verify_citations, redline with diff_versions. Pass include_fate:true on key statutes/rulings for normative_fate (QPC & verified appellate_review); treat higher_court_citations as untyped mentions and never assume no_recorded_review means upheld or final. Cite doc_id, dates, state, official_url. Prompts: research_french_law, verify_legal_citation, audit_legal_brief; dacrel://guide.";
+
 fn build_initialize_result(negotiated: &'static str) -> Value {
     json!({
         "protocolVersion": negotiated,
@@ -1077,7 +1079,7 @@ fn build_initialize_result(negotiated: &'static str) -> Value {
             "title": SERVER_TITLE,
             "version": SERVER_VERSION
         },
-        "instructions": "Dacrel provides French & EU legal research across 35 official open-data corpora (inspect via list_sources or dacrel://sources). Start with search_law (snippets and governing visas default on; filter by date, decision_date_from/to, authority_level, cites, or sources), hydrate full texts in batch via get_documents_batch or dacrel://doc/{source}/{id}, cite-check drafts with verify_citations, redline reforms with diff_versions, and traverse citations with get_citations (supporting per_source_limit and sort_by). Pass include_fate: true on decisive statutes and lower-court rulings to inspect deterministic normative_fate (QPC constitutional review and verified appellate_review); strictly treat higher_court_citations as untyped mentions and never assume no_recorded_review means a ruling was upheld or is final. Always cite canonical doc_id, effective dates, legal state, and official_url. Prompts: research_french_law, verify_legal_citation, audit_legal_brief. Detailed workflow: dacrel://guide."
+        "instructions": MCP_INSTRUCTIONS
     })
 }
 

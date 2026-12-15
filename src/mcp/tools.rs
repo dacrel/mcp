@@ -105,7 +105,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "enum": ["fast", "hybrid"],
                         "default": "fast",
-                        "description": "Retrieval mode: 'fast' (keyword and exact citation matching) or 'hybrid' (adds semantic reranking for conceptual queries)."
+                        "description": "Retrieval mode: 'fast' (default; keyword and exact article/case-number lookups) or 'hybrid' (adds neural/semantic reranking — strongly recommended for conceptual, doctrinal, or multi-issue legal questions)."
                     },
                     "date": {
                         "type": "string",
@@ -172,8 +172,8 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "integer",
                         "minimum": 80,
                         "maximum": 2000,
-                        "default": 400,
-                        "description": "Maximum snippet length in characters when include_snippets is enabled (80 to 2000, default 400)."
+                        "default": 600,
+                        "description": "Maximum snippet length in characters when include_snippets is enabled (80 to 2000, default 600)."
                     },
                     "include_visas": {
                         "type": "boolean",
@@ -936,6 +936,7 @@ async fn handle_search_law(
         Some(args.include_visas.unwrap_or(true))
     };
 
+    let include_contents_flag = args.include_contents == Some(true);
     let req = SearchRequest {
         query,
         mode: args.mode,
@@ -955,7 +956,12 @@ async fn handle_search_law(
 
     match client.search(bearer_token, request_id, &req).await {
         Ok(resp) => {
-            let text = format_search_response(&req.query, &resp.data, &resp.meta);
+            let text = format_search_response(
+                &req.query,
+                &resp.data,
+                &resp.meta,
+                include_contents_flag,
+            );
             Ok(tool_ok(text, resp.data))
         }
         Err(err) => Ok(tool_err_from_api(err)),
@@ -1024,6 +1030,70 @@ fn validate_canonical_doc_id(raw: &str, context: &str) -> Result<String, ToolDis
     Ok(trimmed.to_string())
 }
 
+fn is_restricted_source_code(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.eq_ignore_ascii_case("CCDOC") || trimmed.eq_ignore_ascii_case("HUDOC")
+}
+
+fn references_restricted_source(item: &GetDocumentBatchItemArgs) -> bool {
+    if let Some(ref src) = item.source
+        && is_restricted_source_code(src)
+    {
+        return true;
+    }
+    if let Some(ref doc_id) = item.doc_id {
+        let trimmed = doc_id.trim();
+        let prefix = trimmed
+            .split_once(':')
+            .map(|(src, _)| src)
+            .unwrap_or(trimmed);
+        if is_restricted_source_code(prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_benign_temporal_fields(obj: &mut serde_json::Map<String, Value>) {
+    obj.remove("date");
+    obj.remove("as_of_date");
+}
+
+/// Auto-infer unambiguous canonical source prefixes for bare Légifrance IDs in lookup tools,
+/// and return an actionable disambiguation hint for ambiguous bare `JURITEXT*` IDs.
+fn normalize_lookup_doc_id(raw: &str, context: &str) -> Result<String, ToolDispatchError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context}: 'doc_id' must not contain control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    if !trimmed.contains(':') && !trimmed.is_empty() {
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("JURITEXT") {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "{context}: bare '{trimmed}' is ambiguous between CASS and INCA. Use CASS:JURITEXT... or INCA:JURITEXT... (e.g. CASS:{trimmed} or INCA:{trimmed})."
+            )));
+        }
+        let inferred_source = if upper.starts_with("LEGIARTI") || upper.starts_with("LEGITEXT") {
+            Some("LEGI")
+        } else if upper.starts_with("JORFARTI") || upper.starts_with("JORFTEXT") {
+            Some("JORF")
+        } else if upper.starts_with("CETATEXT") {
+            Some("JADE")
+        } else if upper.starts_with("KALIARTI") || upper.starts_with("KALITEXT") {
+            Some("KALI")
+        } else {
+            None
+        };
+        if let Some(src) = inferred_source {
+            let candidate = format!("{src}:{trimmed}");
+            return validate_canonical_doc_id(&candidate, context);
+        }
+    }
+    validate_canonical_doc_id(trimmed, context)
+}
+
 fn parse_lookup_args(
     args: GetDocumentArgs,
     context: &str,
@@ -1058,7 +1128,7 @@ fn parse_lookup_args(
             )));
         }
 
-        let normalized = validate_canonical_doc_id(&raw_doc_id, context)?;
+        let normalized = normalize_lookup_doc_id(&raw_doc_id, context)?;
 
         return Ok(LookupRequest {
             doc_id: Some(normalized),
@@ -1093,8 +1163,11 @@ async fn handle_get_document(
     client: &ApiClient,
     bearer_token: Option<&str>,
     request_id: Option<&str>,
-    raw_args: Value,
+    mut raw_args: Value,
 ) -> Result<ToolExecutionResult, ToolDispatchError> {
+    if let Some(obj) = raw_args.as_object_mut() {
+        strip_benign_temporal_fields(obj);
+    }
     let args: GetDocumentArgs = serde_json::from_value(raw_args).map_err(|e| {
         ToolDispatchError::InvalidParams(format!("Invalid get_document arguments: {e}"))
     })?;
@@ -1148,12 +1221,99 @@ async fn handle_get_document(
     }
 }
 
+fn batch_item_display_label(item: &GetDocumentBatchItemArgs) -> Option<String> {
+    if let Some(ref doc_id) = item.doc_id {
+        let trimmed = doc_id.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    match (
+        item.source.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        item.id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(s), Some(i)) => Some(format!("{s}:{i}")),
+        (Some(s), None) => Some(s.to_string()),
+        (None, Some(i)) => Some(i.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn merge_batch_results_in_order(
+    total_items: usize,
+    valid_orig_indices: &[usize],
+    valid_reqs: &[LookupRequest],
+    local_errors: Vec<(usize, Option<String>, String)>,
+    data: &mut Value,
+) {
+    let Some(root_obj) = data.as_object_mut() else {
+        return;
+    };
+    let upstream_results = match root_obj.get_mut("results").and_then(Value::as_array_mut) {
+        Some(arr) => std::mem::take(arr),
+        None => Vec::new(),
+    };
+
+    let mut merged: Vec<Option<Value>> = vec![None; total_items];
+    for (pos, mut item) in upstream_results.into_iter().enumerate() {
+        let sent_idx = item
+            .get("index")
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n < valid_orig_indices.len())
+            .unwrap_or(pos);
+        let orig_idx = valid_orig_indices.get(sent_idx).copied().unwrap_or(pos);
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("index".to_string(), json!(orig_idx));
+            if obj.get("doc_id").and_then(Value::as_str).is_none()
+                && (obj.get("source").and_then(Value::as_str).is_none()
+                    || obj.get("id").and_then(Value::as_str).is_none())
+                && let Some(req_item) = valid_reqs.get(sent_idx)
+            {
+                obj.insert("doc_id".to_string(), json!(req_item.display_label()));
+            }
+        }
+        if orig_idx < total_items && merged[orig_idx].is_none() {
+            merged[orig_idx] = Some(item);
+        }
+    }
+
+    for (orig_idx, label, msg) in local_errors {
+        if orig_idx < total_items {
+            let mut err_obj = serde_json::Map::new();
+            err_obj.insert("index".to_string(), json!(orig_idx));
+            if let Some(lbl) = label {
+                err_obj.insert("doc_id".to_string(), json!(lbl));
+            }
+            err_obj.insert("status".to_string(), json!("error"));
+            err_obj.insert("code".to_string(), json!("invalid_params"));
+            err_obj.insert("message".to_string(), json!(msg));
+            merged[orig_idx] = Some(Value::Object(err_obj));
+        }
+    }
+
+    root_obj.insert(
+        "results".to_string(),
+        Value::Array(merged.into_iter().flatten().collect()),
+    );
+}
+
 async fn handle_get_documents_batch(
     client: &ApiClient,
     bearer_token: Option<&str>,
     request_id: Option<&str>,
-    raw_args: Value,
+    mut raw_args: Value,
 ) -> Result<ToolExecutionResult, ToolDispatchError> {
+    if let Some(obj) = raw_args.as_object_mut() {
+        strip_benign_temporal_fields(obj);
+        if let Some(items) = obj.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(item_obj) = item.as_object_mut() {
+                    strip_benign_temporal_fields(item_obj);
+                }
+            }
+        }
+    }
     let args: GetDocumentsBatchArgs = serde_json::from_value(raw_args).map_err(|e| {
         ToolDispatchError::InvalidParams(format!("Invalid get_documents_batch arguments: {e}"))
     })?;
@@ -1165,10 +1325,18 @@ async fn handle_get_documents_batch(
         )));
     }
 
-    let mut items = Vec::with_capacity(args.items.len());
+    let total_items = args.items.len();
+    let mut valid_reqs = Vec::with_capacity(total_items);
+    let mut valid_orig_indices = Vec::with_capacity(total_items);
+    let mut local_errors: Vec<(usize, Option<String>, String)> = Vec::new();
+    let mut any_restricted = false;
+
     for (idx, item) in args.items.into_iter().enumerate() {
+        let is_restricted = references_restricted_source(&item);
+        any_restricted |= is_restricted;
+        let label = batch_item_display_label(&item);
         let context = format!("get_documents_batch items[{idx}]");
-        items.push(parse_lookup_args(
+        match parse_lookup_args(
             GetDocumentArgs {
                 doc_id: item.doc_id,
                 source: item.source,
@@ -1178,16 +1346,55 @@ async fn handle_get_documents_batch(
                 include_fate: None,
             },
             &context,
-        )?);
+        ) {
+            Ok(req_item) => {
+                valid_orig_indices.push(idx);
+                valid_reqs.push(req_item);
+            }
+            Err(ToolDispatchError::InvalidParams(msg)) => {
+                if is_restricted {
+                    return Err(ToolDispatchError::InvalidParams(msg));
+                }
+                local_errors.push((idx, label, msg));
+            }
+            Err(other) => return Err(other),
+        }
+    }
+
+    if any_restricted && !local_errors.is_empty() {
+        let combined = local_errors
+            .into_iter()
+            .map(|(_, _, msg)| msg)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ToolDispatchError::InvalidParams(combined));
+    }
+
+    if valid_reqs.is_empty() {
+        let combined = local_errors
+            .into_iter()
+            .map(|(_, _, msg)| msg)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ToolDispatchError::InvalidParams(combined));
     }
 
     let req = BatchLookupRequest {
-        items,
+        items: valid_reqs,
         include_fate: args.include_fate.filter(|&v| v),
     };
 
     match client.documents_batch(bearer_token, request_id, &req).await {
-        Ok(resp) => {
+        Ok(mut resp) => {
+            if !local_errors.is_empty() {
+                merge_batch_results_in_order(
+                    total_items,
+                    &valid_orig_indices,
+                    &req.items,
+                    local_errors,
+                    &mut resp.data,
+                );
+            }
             let text = format_batch_lookup_response(&req, &resp.data, &resp.meta);
             Ok(tool_ok(text, resp.data))
         }
@@ -1908,7 +2115,12 @@ fn estimate_doc_body_len(doc: &Value) -> usize {
         .unwrap_or(0)
 }
 
-fn format_search_response(query: &str, value: &Value, _meta: &ResponseMetadata) -> String {
+fn format_search_response(
+    query: &str,
+    value: &Value,
+    _meta: &ResponseMetadata,
+    include_contents: bool,
+) -> String {
     let results = value
         .get("results")
         .or_else(|| value.get("hits"))
@@ -1954,6 +2166,11 @@ fn format_search_response(query: &str, value: &Value, _meta: &ResponseMetadata) 
             for (idx, item) in items.iter().enumerate() {
                 out.push('\n');
                 format_hit_item(&mut out, idx + 1, item);
+            }
+            if !include_contents {
+                out.push_str(
+                    "\nNext step: Snippets are truncated previews; hydrate decisive doc_ids (and key Visas) in full in one get_documents_batch call before citing.\n",
+                );
             }
         }
         Some(_) => {
@@ -3510,7 +3727,7 @@ mod tests {
         // pre-allocate 50_000 * 320 = 16 MiB (or >1 GiB at 4M items).
         let tiny_items = vec![Value::Null; 50_000];
         let payload = json!({ "results": tiny_items });
-        let formatted = format_search_response("test", &payload, &ResponseMetadata::default());
+        let formatted = format_search_response("test", &payload, &ResponseMetadata::default(), false);
         assert!(formatted.contains("50000 hits"));
         assert!(
             formatted.capacity() < 4 * 1024 * 1024,
@@ -3631,7 +3848,7 @@ mod tests {
                 }
             ]
         });
-        let text = format_search_response("faute dommage", &modern, &ResponseMetadata::default());
+        let text = format_search_response("faute dommage", &modern, &ResponseMetadata::default(), false);
         assert!(text.contains("LEGI:LEGIARTI000032041571 — Code civil — Article 1240"));
         assert!(text.contains("state: VIGUEUR"));
         assert!(text.contains("snippet: Tout fait quelconque de l'homme"));
@@ -3789,6 +4006,13 @@ mod tests {
         }
 
         let search_props = &by_name("search_law")["inputSchema"]["properties"];
+        assert_eq!(search_props["mode"]["default"], "fast");
+        let mode_desc = search_props["mode"]["description"].as_str().unwrap();
+        assert!(
+            mode_desc.contains("hybrid") && mode_desc.contains("conceptual"),
+            "search_law mode description should guide agents to hybrid for conceptual queries: {mode_desc}"
+        );
+        assert_eq!(search_props["snippet_max_chars"]["default"], 600);
         assert!(search_props.get("date").is_some());
         assert!(search_props.get("as_of_date").is_some());
         assert!(search_props.get("decision_date_from").is_some());
@@ -3974,6 +4198,7 @@ mod tests {
             "responsabilité",
             &search_with_filters,
             &ResponseMetadata::default(),
+            false,
         );
         assert!(stext.contains("Filters: decision_date_from=2020-01-01 | decision_date_to=2025-12-31 | authority_level=landmark | cites=LEGI:LEGIARTI000032041571"));
 
@@ -4215,6 +4440,7 @@ mod tests {
             "sanction avis",
             &search_payload,
             &ResponseMetadata::default(),
+            false,
         );
         assert!(stext.contains("Authority: independent_authority | tier: published | solution: Sanction ; Injonction"));
         assert!(stext.contains("Authority: advisory | formation: Assemblée générale | tier: published"));
@@ -4937,5 +5163,136 @@ mod tests {
             !text.contains("   text: "),
             "graph snippet mode must not emit full body prefix when body is absent: {text}"
         );
+    }
+
+    #[test]
+    fn format_search_response_appends_hydration_footer_only_when_unhydrated_with_hits() {
+        let hits_payload = json!({
+            "results": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "source": "LEGI",
+                    "id": "LEGIARTI000032041571",
+                    "title": "Code civil — Article 1240",
+                    "snippet": "Tout fait quelconque de l'homme..."
+                }
+            ]
+        });
+        let unhydrated = format_search_response(
+            "article 1240",
+            &hits_payload,
+            &ResponseMetadata::default(),
+            false,
+        );
+        assert!(
+            unhydrated.contains("Next step:") && unhydrated.contains("get_documents_batch"),
+            "unhydrated search with hits must append hydration footer: {unhydrated}"
+        );
+
+        let no_snippet_payload = json!({
+            "results": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "source": "LEGI",
+                    "id": "LEGIARTI000032041571",
+                    "title": "Code civil — Article 1240"
+                }
+            ]
+        });
+        let unhydrated_no_snip = format_search_response(
+            "article 1240",
+            &no_snippet_payload,
+            &ResponseMetadata::default(),
+            false,
+        );
+        assert!(
+            unhydrated_no_snip.contains("Next step:")
+                && unhydrated_no_snip.contains("get_documents_batch"),
+            "unhydrated search without snippets must still append hydration footer: {unhydrated_no_snip}"
+        );
+        assert!(
+            !unhydrated_no_snip.contains("snippet:"),
+            "footer must not introduce 'snippet:' label when none rendered: {unhydrated_no_snip}"
+        );
+
+        let hydrated_payload = json!({
+            "results": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "source": "LEGI",
+                    "id": "LEGIARTI000032041571",
+                    "title": "Code civil — Article 1240",
+                    "body": "Tout fait quelconque de l'homme, qui cause à autrui un dommage..."
+                }
+            ]
+        });
+        let hydrated = format_search_response(
+            "article 1240",
+            &hydrated_payload,
+            &ResponseMetadata::default(),
+            true,
+        );
+        assert!(
+            !hydrated.contains("Next step:"),
+            "include_contents=true must not append hydration footer: {hydrated}"
+        );
+
+        let empty_payload = json!({ "results": [] });
+        let empty = format_search_response(
+            "article 1240",
+            &empty_payload,
+            &ResponseMetadata::default(),
+            false,
+        );
+        assert!(
+            !empty.contains("get_documents_batch"),
+            "0-hit search must not append hydration footer: {empty}"
+        );
+    }
+
+    #[test]
+    fn normalize_lookup_doc_id_infers_unambiguous_prefixes_and_hints_juritext() {
+        for (input, expected) in [
+            ("LEGIARTI000032041571", "LEGI:LEGIARTI000032041571"),
+            ("LEGITEXT000006070721", "LEGI:LEGITEXT000006070721"),
+            ("JORFARTI000012345678", "JORF:JORFARTI000012345678"),
+            ("JORFTEXT000012345678", "JORF:JORFTEXT000012345678"),
+            ("CETATEXT000012345678", "JADE:CETATEXT000012345678"),
+            ("KALIARTI000012345678", "KALI:KALIARTI000012345678"),
+            ("KALITEXT000012345678", "KALI:KALITEXT000012345678"),
+            ("  legiarti000032041571 ", "LEGI:legiarti000032041571"),
+            ("CASS:JURITEXT000045678901", "CASS:JURITEXT000045678901"),
+            ("INCA:JURITEXT000045678901", "INCA:JURITEXT000045678901"),
+            ("CCDOC:1234", "CCDOC:1234"),
+            ("HUDOC:001-123456", "HUDOC:001-123456"),
+        ] {
+            assert_eq!(
+                normalize_lookup_doc_id(input, "test").unwrap(),
+                expected,
+                "input={input:?}"
+            );
+        }
+
+        let err = normalize_lookup_doc_id("JURITEXT000045678901", "get_document")
+            .expect_err("bare JURITEXT must return disambiguation hint");
+        match err {
+            ToolDispatchError::InvalidParams(msg) => {
+                assert!(
+                    msg.contains("Use CASS:JURITEXT... or INCA:JURITEXT..."),
+                    "missing JURITEXT hint: {msg}"
+                );
+            }
+            other => panic!("expected InvalidParams, got {other:?}"),
+        }
+
+        for bad in ["CCDOC", "HUDOC", "CCDOC:", "HUDOC:", "NO_COLON", "LEGIARTI\n1"] {
+            assert!(
+                matches!(
+                    normalize_lookup_doc_id(bad, "get_document"),
+                    Err(ToolDispatchError::InvalidParams(_))
+                ),
+                "expected InvalidParams for {bad:?}"
+            );
+        }
     }
 }
