@@ -123,6 +123,8 @@ impl LookupRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatchLookupRequest {
     pub items: Vec<LookupRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_fate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,6 +149,10 @@ pub struct GraphRequest {
     pub per_source_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub include_titles: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_snippets: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_max_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_fate: Option<bool>,
 }
@@ -189,6 +195,8 @@ pub struct VerifyRequest {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub as_of_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_fate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

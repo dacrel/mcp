@@ -281,6 +281,11 @@ pub fn list_tool_definitions() -> Vec<Value> {
                                 }
                             }
                         }
+                    },
+                    "include_fate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, compute deterministic normative_fate for returned documents (up to gateway's per-batch cap: Conseil constitutionnel QPC review for statutes and verified appellate review (appellate_review) vs untyped higher_court_citations for lower-court rulings; no_recorded_review does not imply upheld or final)."
                     }
                 }
             },
@@ -366,6 +371,18 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": true,
                         "description": "When true (default), hydrate returned citation hits with canonical titles and legal states where available."
+                    },
+                    "include_snippets": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, attach bounded citation-context snippets and highlights on returned citation hits without hydrating full text bodies."
+                    },
+                    "snippet_max_chars": {
+                        "type": "integer",
+                        "minimum": 80,
+                        "maximum": 2000,
+                        "default": 360,
+                        "description": "Maximum snippet length in characters when include_snippets is enabled (80 to 2000, default 360)."
                     },
                     "include_fate": {
                         "type": "boolean",
@@ -454,6 +471,11 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
                         "description": "Optional alias for 'as_of_date' in YYYY-MM-DD format at which to check legal validity."
+                    },
+                    "include_fate": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "When true, compute deterministic normative_fate for verified citations (Conseil constitutionnel QPC review and verified appellate review (appellate_review) vs untyped higher_court_citations; no_recorded_review does not imply upheld or final) and report fate_checked/adverse_fate/fate_skipped_cap in the summary."
                     }
                 }
             },
@@ -648,6 +670,7 @@ struct GetDocumentBatchItemArgs {
 #[serde(deny_unknown_fields)]
 struct GetDocumentsBatchArgs {
     items: Vec<GetDocumentBatchItemArgs>,
+    include_fate: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -665,6 +688,8 @@ struct GetCitationsArgs {
     limit: Option<u32>,
     per_source_limit: Option<u32>,
     include_titles: Option<bool>,
+    include_snippets: Option<bool>,
+    snippet_max_chars: Option<usize>,
     include_fate: Option<bool>,
 }
 
@@ -685,6 +710,7 @@ struct VerifyCitationsArgs {
     text: Option<String>,
     date: Option<String>,
     as_of_date: Option<String>,
+    include_fate: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1155,7 +1181,10 @@ async fn handle_get_documents_batch(
         )?);
     }
 
-    let req = BatchLookupRequest { items };
+    let req = BatchLookupRequest {
+        items,
+        include_fate: args.include_fate.filter(|&v| v),
+    };
 
     match client.documents_batch(bearer_token, request_id, &req).await {
         Ok(resp) => {
@@ -1258,6 +1287,13 @@ async fn handle_get_citations(
             "get_citations 'per_source_limit' must be between 1 and 50, got {psl}."
         )));
     }
+    if let Some(max_chars) = args.snippet_max_chars
+        && !(MIN_SNIPPET_MAX_CHARS as usize..=MAX_SNIPPET_MAX_CHARS as usize).contains(&max_chars)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "get_citations 'snippet_max_chars' must be between {MIN_SNIPPET_MAX_CHARS} and {MAX_SNIPPET_MAX_CHARS}, got {max_chars}."
+        )));
+    }
 
     let req = GraphRequest {
         doc_id,
@@ -1274,6 +1310,8 @@ async fn handle_get_citations(
             None
         },
         include_titles: Some(args.include_titles.unwrap_or(true)),
+        include_snippets: args.include_snippets.filter(|&v| v),
+        snippet_max_chars: args.snippet_max_chars,
         include_fate: args.include_fate.filter(|&v| v),
     };
 
@@ -1409,6 +1447,7 @@ async fn handle_verify_citations(
         citations,
         text,
         as_of_date,
+        include_fate: args.include_fate.filter(|&v| v),
     };
 
     match client.verify(bearer_token, request_id, &req).await {
@@ -2226,6 +2265,9 @@ fn format_batch_lookup_response(
 
                 match status {
                     "ok" => {
+                        if let Some(fate) = item.get("normative_fate").and_then(Value::as_object) {
+                            format_normative_fate_section(&mut out, fate);
+                        }
                         if let Some(docs) = item.get("documents").and_then(Value::as_array) {
                             if docs.is_empty() {
                                 out.push_str("(no document records returned)\n");
@@ -2427,7 +2469,17 @@ fn format_graph_response(
     };
 
     let target_not_found = value.get("found").and_then(Value::as_bool) == Some(false);
-    let cap = capped_string_capacity(256usize.saturating_add(count.saturating_mul(256)));
+    let snippet_bytes: usize = items
+        .map(|list| {
+            list.iter()
+                .fold(0usize, |acc, item| acc.saturating_add(estimate_doc_body_len(item)))
+        })
+        .unwrap_or(0);
+    let cap = capped_string_capacity(
+        256usize
+            .saturating_add(count.saturating_mul(256))
+            .saturating_add(snippet_bytes),
+    );
     let mut out = String::with_capacity(cap);
     if target_not_found {
         let _ = writeln!(out, "{label} for {target}: target not found");
@@ -2984,11 +3036,36 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                     .get("valid_in_force")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let flagged = total.saturating_sub(valid);
-                let _ = writeln!(out, "Verdict: FLAGGED ({flagged} issue(s) detected)");
+                let adverse = sum
+                    .get("adverse_fate")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let status_issues = total.saturating_sub(valid);
+                if status_issues == 0 && adverse > 0 {
+                    let _ = writeln!(
+                        out,
+                        "Verdict: FLAGGED ({adverse} adverse normative fate issue(s) detected)"
+                    );
+                } else if adverse > 0 {
+                    let _ = writeln!(
+                        out,
+                        "Verdict: FLAGGED ({status_issues} citation issue(s), {adverse} adverse normative fate issue(s) detected)"
+                    );
+                } else {
+                    let _ = writeln!(out, "Verdict: FLAGGED ({status_issues} issue(s) detected)");
+                }
             }
         }
         let mut wrote = false;
+        let mut write_summary_metric = |out: &mut String, key: &str, n: u64| {
+            if !wrote {
+                out.push_str("Summary: ");
+                wrote = true;
+            } else {
+                out.push_str(" | ");
+            }
+            let _ = write!(out, "{key}={n}");
+        };
         for key in [
             "valid_in_force",
             "abrogated",
@@ -3001,14 +3078,18 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
             if let Some(n) = sum.get(key).and_then(Value::as_u64)
                 && (n > 0 || key == "valid_in_force")
             {
-                if !wrote {
-                    out.push_str("Summary: ");
-                    wrote = true;
-                } else {
-                    out.push_str(" | ");
-                }
-                let _ = write!(out, "{key}={n}");
+                write_summary_metric(&mut out, key, n);
             }
+        }
+        for key in ["fate_checked", "adverse_fate"] {
+            if let Some(n) = sum.get(key).and_then(Value::as_u64) {
+                write_summary_metric(&mut out, key, n);
+            }
+        }
+        if let Some(n) = sum.get("fate_skipped_cap").and_then(Value::as_u64)
+            && n > 0
+        {
+            write_summary_metric(&mut out, "fate_skipped_cap", n);
         }
         if wrote {
             out.push('\n');
@@ -3097,6 +3178,12 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                 }
                 if let Some(sugg) = str_field(obj, "suggested_citation") {
                     let _ = writeln!(out, "   suggested_citation: {sugg}");
+                }
+                if obj.get("adverse_fate").and_then(Value::as_bool) == Some(true) {
+                    out.push_str("   adverse_fate: true\n");
+                }
+                if let Some(fate) = obj.get("normative_fate").and_then(Value::as_object) {
+                    format_normative_fate_section(&mut out, fate);
                 }
             }
         }
@@ -3727,7 +3814,13 @@ mod tests {
             );
         }
 
-        for tool in ["get_document", "get_citations", "check_in_force"] {
+        for tool in [
+            "get_document",
+            "get_documents_batch",
+            "get_citations",
+            "check_in_force",
+            "verify_citations",
+        ] {
             let props = &by_name(tool)["inputSchema"]["properties"];
             assert_eq!(
                 props["include_fate"]["type"], "boolean",
@@ -3757,12 +3850,13 @@ mod tests {
                 .unwrap()
                 .contains("cited_by")
         );
+        assert_eq!(citations_props["include_snippets"]["type"], "boolean");
+        assert_eq!(citations_props["include_snippets"]["default"], false);
+        assert_eq!(citations_props["snippet_max_chars"]["type"], "integer");
+        assert_eq!(citations_props["snippet_max_chars"]["minimum"], 80);
+        assert_eq!(citations_props["snippet_max_chars"]["maximum"], 2000);
+        assert_eq!(citations_props["snippet_max_chars"]["default"], 360);
 
-        assert!(
-            by_name("verify_citations")["inputSchema"]["properties"]
-                .get("include_fate")
-                .is_none()
-        );
         assert!(
             by_name("get_documents_batch")["inputSchema"]["properties"]["items"]["items"]
                 ["properties"]
@@ -4018,6 +4112,8 @@ mod tests {
             limit: None,
             per_source_limit: None,
             include_titles: Some(true),
+            include_snippets: None,
+            snippet_max_chars: None,
             include_fate: None,
         };
         assert!(
@@ -4463,5 +4559,383 @@ mod tests {
                 "unexpected error for {tool} ({bad_args}): {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn gateway_parity_request_serialization_and_validation() {
+        // 1. VerifyRequest omits include_fate when None and serializes true when Some(true).
+        let verify_default = VerifyRequest {
+            citations: Some(vec!["art. 1240 C. civ.".to_string()]),
+            text: None,
+            as_of_date: None,
+            include_fate: None,
+        };
+        let v_default_json = serde_json::to_value(&verify_default).unwrap();
+        assert!(v_default_json.get("include_fate").is_none());
+
+        let verify_with_fate = VerifyRequest {
+            include_fate: Some(true),
+            ..verify_default
+        };
+        assert_eq!(
+            serde_json::to_value(&verify_with_fate).unwrap()["include_fate"],
+            true
+        );
+
+        // 2. BatchLookupRequest omits include_fate when None and serializes top-level true when Some(true).
+        let batch_default = BatchLookupRequest {
+            items: vec![LookupRequest {
+                doc_id: Some("LEGI:LEGIARTI000032041571".to_string()),
+                source: None,
+                id: None,
+                path: None,
+                all: None,
+                include_fate: None,
+            }],
+            include_fate: None,
+        };
+        let b_default_json = serde_json::to_value(&batch_default).unwrap();
+        assert!(b_default_json.get("include_fate").is_none());
+        assert!(b_default_json["items"][0].get("include_fate").is_none());
+
+        let batch_with_fate = BatchLookupRequest {
+            include_fate: Some(true),
+            ..batch_default
+        };
+        let b_fate_json = serde_json::to_value(&batch_with_fate).unwrap();
+        assert_eq!(b_fate_json["include_fate"], true);
+        assert!(b_fate_json["items"][0].get("include_fate").is_none());
+
+        // 3. GraphRequest omits include_snippets/snippet_max_chars when None and serializes when set.
+        let graph_default = GraphRequest {
+            doc_id: Some("LEGI:LEGIARTI000032041571".to_string()),
+            citation: None,
+            date: None,
+            date_from: None,
+            sort_by: None,
+            sources: None,
+            exclude: None,
+            limit: None,
+            per_source_limit: None,
+            include_titles: Some(true),
+            include_snippets: None,
+            snippet_max_chars: None,
+            include_fate: None,
+        };
+        let g_default_json = serde_json::to_value(&graph_default).unwrap();
+        assert!(g_default_json.get("include_snippets").is_none());
+        assert!(g_default_json.get("snippet_max_chars").is_none());
+
+        let graph_snippets = GraphRequest {
+            include_snippets: Some(true),
+            snippet_max_chars: Some(480),
+            ..graph_default
+        };
+        let g_snip_json = serde_json::to_value(&graph_snippets).unwrap();
+        assert_eq!(g_snip_json["include_snippets"], true);
+        assert_eq!(g_snip_json["snippet_max_chars"], 480);
+
+        // 4. Local validation bounds: get_citations snippet_max_chars (80..=2000) & batch per-item include_fate.
+        let client = ApiClient::new("http://127.0.0.1:1", std::time::Duration::from_millis(50))
+            .expect("client");
+        for (tool, bad_args) in [
+            (
+                "get_citations",
+                json!({
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "direction": "cited_by",
+                    "include_snippets": true,
+                    "snippet_max_chars": 0
+                }),
+            ),
+            (
+                "get_citations",
+                json!({
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "direction": "cited_by",
+                    "include_snippets": true,
+                    "snippet_max_chars": 79
+                }),
+            ),
+            (
+                "get_citations",
+                json!({
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "direction": "cites",
+                    "include_snippets": true,
+                    "snippet_max_chars": 2001
+                }),
+            ),
+            (
+                "get_documents_batch",
+                json!({
+                    "items": [{ "doc_id": "LEGI:LEGIARTI000032041571", "include_fate": true }]
+                }),
+            ),
+        ] {
+            let err = execute_tool(&client, None, None, tool, bad_args.clone())
+                .await
+                .expect_err(&format!("expected InvalidParams for {tool} with {bad_args}"));
+            assert!(
+                matches!(err, ToolDispatchError::InvalidParams(_)),
+                "unexpected error for {tool} ({bad_args}): {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_verify_with_normative_fate_and_adverse_summary() {
+        // Case 1: All citations valid_in_force, but 1 has adverse_fate -> FLAGGED with adverse fate count.
+        let verify_fate_only = json!({
+            "request_id": "req_ver_fate_1",
+            "elapsed_ms": 18.4,
+            "as_of_date": "2026-04-01",
+            "summary": {
+                "total": 3,
+                "valid_in_force": 3,
+                "abrogated": 0,
+                "superseded": 0,
+                "not_yet_in_force": 0,
+                "wrong_code": 0,
+                "not_found": 0,
+                "ambiguous": 0,
+                "fate_checked": 2,
+                "adverse_fate": 1,
+                "fate_skipped_cap": 1,
+                "clean": false
+            },
+            "results": [
+                {
+                    "citation": "art. L. 114-6 C. env.",
+                    "status": "valid_in_force",
+                    "doc_id": "LEGI:LEGIARTI_L114_6",
+                    "state": "VIGUEUR",
+                    "adverse_fate": true,
+                    "normative_fate": {
+                        "status": "unconstitutional",
+                        "constitutional_review": [
+                            {
+                                "doc_id": "CONSTIT:CONSTEXT000039999999",
+                                "decision_number": "2019-823 QPC",
+                                "decision_date": "2020-01-31",
+                                "outcome": "unconstitutional",
+                                "abrogation_deferred": true
+                            }
+                        ],
+                        "supreme_court_citations": { "total_constit": 1, "total_supreme": 4 }
+                    }
+                },
+                {
+                    "citation": "CA Paris 12 janv. 2023",
+                    "status": "valid_in_force",
+                    "doc_id": "JUDILIBRE:CA_PARIS_123",
+                    "normative_fate": {
+                        "status": "no_recorded_review",
+                        "supreme_court_citations": { "total_constit": 0, "total_supreme": 0 },
+                        "appellate_review": {
+                            "status": "no_recorded_review",
+                            "total_higher_court_citers": 0,
+                            "reviews": [],
+                            "higher_court_citations": []
+                        }
+                    }
+                },
+                {
+                    "citation": "art. 1240 C. civ.",
+                    "status": "valid_in_force",
+                    "doc_id": "LEGI:LEGIARTI000032041571"
+                }
+            ]
+        });
+        let text = format_verify_response(&verify_fate_only, &ResponseMetadata::default());
+        assert!(
+            text.contains("Verdict: FLAGGED (1 adverse normative fate issue(s) detected)"),
+            "unexpected verdict: {text}"
+        );
+        assert!(
+            text.contains(
+                "Summary: valid_in_force=3 | fate_checked=2 | adverse_fate=1 | fate_skipped_cap=1"
+            ),
+            "unexpected summary: {text}"
+        );
+        assert!(text.contains("adverse_fate: true"));
+        assert!(
+            text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 4"),
+            "missing QPC fate: {text}"
+        );
+        assert!(text.contains("2019-823 QPC"));
+        assert!(text.contains("deferred abrogation"));
+        assert!(
+            text.contains("no recorded appellate review in indexed corpus (does not imply upheld or final)"),
+            "missing open-world appellate caveat: {text}"
+        );
+
+        // Case 2: Combined citation issue + adverse fate -> both counts surfaced cleanly.
+        let verify_mixed = json!({
+            "summary": {
+                "total": 2,
+                "valid_in_force": 1,
+                "abrogated": 1,
+                "superseded": 0,
+                "not_yet_in_force": 0,
+                "wrong_code": 0,
+                "not_found": 0,
+                "ambiguous": 0,
+                "fate_checked": 1,
+                "adverse_fate": 1,
+                "fate_skipped_cap": 0,
+                "clean": false
+            },
+            "results": []
+        });
+        let mixed_text = format_verify_response(&verify_mixed, &ResponseMetadata::default());
+        assert!(
+            mixed_text.contains(
+                "Verdict: FLAGGED (1 citation issue(s), 1 adverse normative fate issue(s) detected)"
+            ),
+            "unexpected mixed verdict: {mixed_text}"
+        );
+        assert!(mixed_text.contains("fate_checked=1 | adverse_fate=1"));
+        assert!(
+            !mixed_text.contains("fate_skipped_cap"),
+            "zero fate_skipped_cap should not clutter summary: {mixed_text}"
+        );
+    }
+
+    #[test]
+    fn format_batch_lookup_renders_item_normative_fate_and_preserves_omitted() {
+        let req = BatchLookupRequest {
+            items: vec![
+                LookupRequest {
+                    doc_id: Some("LEGI:LEGIARTI_L114_6".to_string()),
+                    source: None,
+                    id: None,
+                    path: None,
+                    all: None,
+                    include_fate: None,
+                },
+                LookupRequest {
+                    doc_id: Some("JUDILIBRE:CA_LYON_456".to_string()),
+                    source: None,
+                    id: None,
+                    path: None,
+                    all: None,
+                    include_fate: None,
+                },
+            ],
+            include_fate: Some(true),
+        };
+        let payload = json!({
+            "results": [
+                {
+                    "index": 0,
+                    "source": "LEGI",
+                    "id": "LEGIARTI_L114_6",
+                    "status": "ok",
+                    "normative_fate": {
+                        "status": "unconstitutional",
+                        "constitutional_review": [
+                            {
+                                "doc_id": "CONSTIT:CONSTEXT000039999999",
+                                "decision_number": "2019-823 QPC",
+                                "decision_date": "2020-01-31",
+                                "outcome": "unconstitutional"
+                            }
+                        ],
+                        "supreme_court_citations": { "total_constit": 1, "total_supreme": 2 }
+                    },
+                    "documents": [
+                        {
+                            "doc_id": "LEGI:LEGIARTI_L114_6",
+                            "title": "Code de l'environnement — Article L. 114-6",
+                            "state": "VIGUEUR",
+                            "body": "Texte canonique."
+                        }
+                    ]
+                },
+                {
+                    "index": 1,
+                    "source": "JUDILIBRE",
+                    "id": "CA_LYON_456",
+                    "status": "ok",
+                    "normative_fate": {
+                        "status": "reversed",
+                        "supreme_court_citations": { "total_constit": 0, "total_supreme": 1 },
+                        "appellate_review": {
+                            "status": "reversed",
+                            "total_higher_court_citers": 1,
+                            "reviews": [
+                                {
+                                    "doc_id": "CASS:JURITEXT000051111111",
+                                    "source": "CASS",
+                                    "decision_date": "2024-05-14",
+                                    "outcome": "reversed",
+                                    "raw_solution": "Cassation",
+                                    "match_method": "rg_and_date"
+                                }
+                            ],
+                            "higher_court_citations": []
+                        }
+                    },
+                    "documents": [
+                        {
+                            "doc_id": "JUDILIBRE:CA_LYON_456",
+                            "title": "CA Lyon, 14 mai 2022",
+                            "body": "Arrêt attaqué."
+                        }
+                    ]
+                }
+            ]
+        });
+        let text = format_batch_lookup_response(&req, &payload, &ResponseMetadata::default());
+        assert!(text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 2"));
+        assert!(text.contains("2019-823 QPC"));
+        assert!(text.contains("Appellate Review: status=reversed | verified reviews: 1"));
+        assert!(text.contains("CASS:JURITEXT000051111111"));
+        // Normative Fate appears before document body so callers see fate prominently.
+        let fate_pos = text.find("Normative Fate: status=unconstitutional").unwrap();
+        let body_pos = text.find("Texte canonique.").unwrap();
+        assert!(fate_pos < body_pos);
+    }
+
+    #[test]
+    fn format_graph_renders_snippets_and_highlights_without_body() {
+        let payload = json!({
+            "found": true,
+            "total_citing": 2,
+            "sort_by": "authority",
+            "results": [
+                {
+                    "doc_id": "CASS:JURITEXT000049999999",
+                    "source": "CASS",
+                    "id": "JURITEXT000049999999",
+                    "title": "Cour de cassation, Civ. 2e, 10 janv. 2024",
+                    "pub_date": "2024-01-10",
+                    "snippet": "Vu l'article 1240 du code civil ; tout fait quelconque de l'homme qui cause à autrui un dommage...",
+                    "highlights": [
+                        "Vu l'article 1240 du code civil ; tout fait quelconque de l'homme qui cause à autrui un dommage...",
+                        "Attendu que la cour d'appel a violé le texte susvisé"
+                    ]
+                },
+                {
+                    "doc_id": "CASS:JURITEXT000048888888",
+                    "source": "CASS",
+                    "id": "JURITEXT000048888888",
+                    "title": "Cour de cassation, Com., 5 mai 2023"
+                }
+            ]
+        });
+        let text = format_graph_response(
+            "LEGI:LEGIARTI000032041571",
+            "cited_by",
+            &payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(text.contains("snippet: Vu l'article 1240 du code civil"));
+        assert!(text.contains("highlights: Attendu que la cour d'appel a violé le texte susvisé"));
+        assert!(
+            !text.contains("   text: "),
+            "graph snippet mode must not emit full body prefix when body is absent: {text}"
+        );
     }
 }

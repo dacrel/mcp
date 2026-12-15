@@ -9774,3 +9774,417 @@ async fn symmetric_date_and_as_of_date_aliases_forward_cleanly_end_to_end() {
         "conflicting date/as_of_date must be rejected locally before hitting upstream"
     );
 }
+
+#[tokio::test]
+async fn gateway_parity_verify_batch_fate_and_graph_snippets_end_to_end() {
+    let recorded: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_verify = Arc::clone(&recorded);
+    let rec_batch = Arc::clone(&recorded);
+    let rec_cited_by = Arc::clone(&recorded);
+    let rec_cites = Arc::clone(&recorded);
+
+    let app = Router::new()
+        .route(
+            "/v1/verify",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let rec = Arc::clone(&rec_verify);
+                async move {
+                    let include_fate = body.get("include_fate").and_then(Value::as_bool) == Some(true);
+                    rec.lock().unwrap().push(("/v1/verify".to_string(), body));
+                    if include_fate {
+                        axum::Json(json!({
+                            "as_of_date": "2026-04-01",
+                            "elapsed_ms": 14.2,
+                            "summary": {
+                                "total": 2,
+                                "valid_in_force": 2,
+                                "abrogated": 0,
+                                "superseded": 0,
+                                "not_yet_in_force": 0,
+                                "wrong_code": 0,
+                                "not_found": 0,
+                                "ambiguous": 0,
+                                "fate_checked": 1,
+                                "adverse_fate": 1,
+                                "fate_skipped_cap": 1,
+                                "clean": false
+                            },
+                            "results": [
+                                {
+                                    "citation": "art. L. 114-6 C. env.",
+                                    "status": "valid_in_force",
+                                    "in_force": true,
+                                    "doc_id": "LEGI:LEGIARTI_L114_6",
+                                    "adverse_fate": true,
+                                    "normative_fate": {
+                                        "status": "unconstitutional",
+                                        "constitutional_review": [
+                                            {
+                                                "doc_id": "CONSTIT:CONSTEXT000039999999",
+                                                "decision_number": "2019-823 QPC",
+                                                "decision_date": "2020-01-31",
+                                                "outcome": "unconstitutional"
+                                            }
+                                        ],
+                                        "supreme_court_citations": { "total_constit": 1, "total_supreme": 3 }
+                                    }
+                                },
+                                {
+                                    "citation": "art. 1240 C. civ.",
+                                    "status": "valid_in_force",
+                                    "in_force": true,
+                                    "doc_id": "LEGI:LEGIARTI000032041571"
+                                }
+                            ]
+                        }))
+                    } else {
+                        axum::Json(json!({
+                            "as_of_date": "2026-04-01",
+                            "elapsed_ms": 4.1,
+                            "summary": {
+                                "total": 1,
+                                "valid_in_force": 1,
+                                "abrogated": 0,
+                                "superseded": 0,
+                                "not_yet_in_force": 0,
+                                "wrong_code": 0,
+                                "not_found": 0,
+                                "ambiguous": 0,
+                                "clean": true
+                            },
+                            "results": [
+                                {
+                                    "citation": "art. 1240 C. civ.",
+                                    "status": "valid_in_force",
+                                    "in_force": true,
+                                    "doc_id": "LEGI:LEGIARTI000032041571"
+                                }
+                            ]
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v1/documents/batch",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let rec = Arc::clone(&rec_batch);
+                async move {
+                    let include_fate = body.get("include_fate").and_then(Value::as_bool) == Some(true);
+                    rec.lock()
+                        .unwrap()
+                        .push(("/v1/documents/batch".to_string(), body));
+                    let mut item = json!({
+                        "index": 0,
+                        "source": "LEGI",
+                        "id": "LEGIARTI_L114_6",
+                        "status": "ok",
+                        "documents": [
+                            {
+                                "doc_id": "LEGI:LEGIARTI_L114_6",
+                                "title": "Code de l'environnement — Article L. 114-6",
+                                "state": "VIGUEUR",
+                                "body": "Texte intégral."
+                            }
+                        ]
+                    });
+                    if include_fate {
+                        item["normative_fate"] = json!({
+                            "status": "unconstitutional",
+                            "constitutional_review": [
+                                {
+                                    "doc_id": "CONSTIT:CONSTEXT000039999999",
+                                    "decision_number": "2019-823 QPC",
+                                    "decision_date": "2020-01-31",
+                                    "outcome": "unconstitutional"
+                                }
+                            ],
+                            "supreme_court_citations": { "total_constit": 1, "total_supreme": 2 }
+                        });
+                    }
+                    axum::Json(json!({ "results": [item] }))
+                }
+            }),
+        )
+        .route(
+            "/v1/graph/cited-by",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let rec = Arc::clone(&rec_cited_by);
+                async move {
+                    let include_snippets =
+                        body.get("include_snippets").and_then(Value::as_bool) == Some(true);
+                    rec.lock()
+                        .unwrap()
+                        .push(("/v1/graph/cited-by".to_string(), body));
+                    let mut hit = json!({
+                        "doc_id": "CASS:JURITEXT000049999999",
+                        "source": "CASS",
+                        "id": "JURITEXT000049999999",
+                        "title": "Cour de cassation, Civ. 2e"
+                    });
+                    if include_snippets {
+                        hit["snippet"] = json!("Vu l'article 1240 du code civil...");
+                        hit["highlights"] = json!(["Attendu que la faute est caractérisée"]);
+                    }
+                    axum::Json(json!({ "found": true, "total_citing": 1, "results": [hit] }))
+                }
+            }),
+        )
+        .route(
+            "/v1/graph/cites",
+            post(move |axum::Json(body): axum::Json<Value>| {
+                let rec = Arc::clone(&rec_cites);
+                async move {
+                    let include_snippets =
+                        body.get("include_snippets").and_then(Value::as_bool) == Some(true);
+                    rec.lock()
+                        .unwrap()
+                        .push(("/v1/graph/cites".to_string(), body));
+                    let mut hit = json!({
+                        "doc_id": "LEGI:LEGIARTI000032041571",
+                        "source": "LEGI",
+                        "id": "LEGIARTI000032041571",
+                        "title": "Code civil — Article 1240"
+                    });
+                    if include_snippets {
+                        hit["snippet"] = json!("Tout fait quelconque de l'homme...");
+                        hit["highlights"] = json!(["réparation du dommage"]);
+                    }
+                    axum::Json(json!({ "found": true, "total_cited": 1, "results": [hit] }))
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let server = McpServer::new(ApiClient::new(format!("http://{addr}"), Duration::from_secs(5)).unwrap());
+
+    // 1. verify_citations: omitted / false omits include_fate; true forwards & formats normative_fate + summary.
+    for (id, args) in [
+        (1, json!({ "citations": ["art. 1240 C. civ."] })),
+        (2, json!({ "citations": ["art. 1240 C. civ."], "include_fate": false })),
+    ] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "verify_citations", "arguments": args }
+                }),
+                Some("tok_parity"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("Verdict: CLEAN"));
+        assert!(!text.contains("Normative Fate:"));
+        let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
+        assert_eq!(path, "/v1/verify");
+        assert!(sent.get("include_fate").is_none());
+    }
+
+    let resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "verify_citations",
+                    "arguments": {
+                        "citations": ["art. L. 114-6 C. env.", "art. 1240 C. civ."],
+                        "include_fate": true
+                    }
+                }
+            }),
+            Some("tok_parity"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Verdict: FLAGGED (1 adverse normative fate issue(s) detected)"));
+    assert!(text.contains("fate_checked=1 | adverse_fate=1 | fate_skipped_cap=1"));
+    assert!(text.contains("adverse_fate: true"));
+    assert!(text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 3"));
+    assert_eq!(resp["result"]["structuredContent"]["summary"]["adverse_fate"], 1);
+    let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
+    assert_eq!(path, "/v1/verify");
+    assert_eq!(sent["include_fate"], true);
+
+    // 2. get_documents_batch: omitted / false omits include_fate; true forwards top-level include_fate & renders fate.
+    for (id, args) in [
+        (4, json!({ "items": [{ "doc_id": "LEGI:LEGIARTI_L114_6" }] })),
+        (5, json!({ "items": [{ "doc_id": "LEGI:LEGIARTI_L114_6" }], "include_fate": false })),
+    ] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "get_documents_batch", "arguments": args }
+                }),
+                Some("tok_parity"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("Normative Fate:"));
+        let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
+        assert_eq!(path, "/v1/documents/batch");
+        assert!(sent.get("include_fate").is_none());
+    }
+
+    let resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_documents_batch",
+                    "arguments": {
+                        "items": [{ "doc_id": "LEGI:LEGIARTI_L114_6" }],
+                        "include_fate": true
+                    }
+                }
+            }),
+            Some("tok_parity"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], false, "{resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 2"));
+    assert!(text.contains("2019-823 QPC"));
+    assert_eq!(
+        resp["result"]["structuredContent"]["results"][0]["normative_fate"]["status"],
+        "unconstitutional"
+    );
+    let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
+    assert_eq!(path, "/v1/documents/batch");
+    assert_eq!(sent["include_fate"], true);
+    assert!(sent["items"][0].get("include_fate").is_none());
+
+    // 3. get_citations: omitted / false omits include_snippets; true + bounds forwards to both cited-by and cites.
+    for (id, args) in [
+        (7, json!({ "doc_id": "LEGI:LEGIARTI000032041571", "direction": "cited_by" })),
+        (8, json!({ "doc_id": "LEGI:LEGIARTI000032041571", "direction": "cited_by", "include_snippets": false })),
+    ] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": "get_citations", "arguments": args }
+                }),
+                Some("tok_parity"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("snippet:"));
+        let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
+        assert_eq!(path, "/v1/graph/cited-by");
+        assert!(sent.get("include_snippets").is_none());
+        assert!(sent.get("snippet_max_chars").is_none());
+    }
+
+    for (id, direction, expected_path, max_chars, expected_snippet, expected_hl) in [
+        (
+            9,
+            "cited_by",
+            "/v1/graph/cited-by",
+            80,
+            "snippet: Vu l'article 1240 du code civil...",
+            "highlights: Attendu que la faute est caractérisée",
+        ),
+        (
+            10,
+            "cites",
+            "/v1/graph/cites",
+            2000,
+            "snippet: Tout fait quelconque de l'homme...",
+            "highlights: réparation du dommage",
+        ),
+    ] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_citations",
+                        "arguments": {
+                            "doc_id": "LEGI:LEGIARTI000032041571",
+                            "direction": direction,
+                            "include_snippets": true,
+                            "snippet_max_chars": max_chars
+                        }
+                    }
+                }),
+                Some("tok_parity"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{resp}");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains(expected_snippet), "{text}");
+        assert!(text.contains(expected_hl), "{text}");
+        assert!(!text.contains("   text: "), "{text}");
+        let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
+        assert_eq!(path, expected_path);
+        assert_eq!(sent["include_snippets"], true);
+        assert_eq!(sent["snippet_max_chars"], max_chars);
+        assert!(sent.get("include_contents").is_none());
+    }
+
+    // 4. Out-of-bounds snippet_max_chars rejected locally (-32602) without hitting upstream.
+    let before = recorded.lock().unwrap().len();
+    for bad_max in [79, 2001] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_citations",
+                        "arguments": {
+                            "doc_id": "LEGI:LEGIARTI000032041571",
+                            "direction": "cited_by",
+                            "include_snippets": true,
+                            "snippet_max_chars": bad_max
+                        }
+                    }
+                }),
+                Some("tok_parity"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["error"]["code"], -32602, "{resp}");
+    }
+    assert_eq!(
+        recorded.lock().unwrap().len(),
+        before,
+        "out-of-bounds snippet_max_chars must be rejected locally before hitting upstream"
+    );
+}
