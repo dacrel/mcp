@@ -10761,3 +10761,124 @@ async fn crfpa_mode_normalization_ce_alias_422_hint_and_max_body_chars_dispositi
         assert_eq!(bad_resp["error"]["code"], -32602);
     }
 }
+
+#[tokio::test]
+async fn cjue_cjeu_aliases_normalize_to_eurlex_while_restricted_stay_rejected() {
+    let (api_url, mock_state) = start_mock_api().await;
+    let client = ApiClient::new(&api_url, Duration::from_secs(10)).unwrap();
+    let server = McpServer::new(client);
+
+    // 1. search_law normalizes and deduplicates CJUE/CJEU alongside EURLEX
+    let search_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_law",
+                    "arguments": {
+                        "query": "Kanavape libre circulation article 34 TFUE",
+                        "sources": ["EURLEX", "CJUE", "cjeu"]
+                    }
+                }
+            }),
+            Some("tok_cjue"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(search_resp["result"]["isError"], false, "{search_resp}");
+    assert_eq!(
+        mock_state.last_request().unwrap().body.unwrap()["sources"],
+        json!(["EURLEX"])
+    );
+
+    // 2. get_document normalizes CJUE:doc_id and source:"CJEU" to EURLEX
+    for args in [
+        json!({ "doc_id": "CJUE:62018CJ0663" }),
+        json!({ "source": "CJEU", "id": "62018CJ0663" }),
+    ] {
+        let doc_resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 202,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_document",
+                        "arguments": args
+                    }
+                }),
+                Some("tok_cjue"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(doc_resp["result"]["isError"], false, "{doc_resp}");
+        let req_body = mock_state.last_request().unwrap().body.unwrap();
+        if req_body.get("doc_id").is_some() {
+            assert_eq!(req_body["doc_id"], "EURLEX:62018CJ0663");
+        } else {
+            assert_eq!(req_body["source"], "EURLEX");
+            assert_eq!(req_body["id"], "62018CJ0663");
+        }
+    }
+
+    // 3. get_documents_batch normalizes CJUE/CJEU items to EURLEX
+    let batch_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 203,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_documents_batch",
+                    "arguments": {
+                        "items": [
+                            { "doc_id": "CJUE:62018CJ0663" },
+                            { "source": "cjeu", "id": "32016R0679" }
+                        ]
+                    }
+                }
+            }),
+            Some("tok_cjue"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(batch_resp["result"]["isError"], false, "{batch_resp}");
+    let sent_items = mock_state.last_request().unwrap().body.unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(sent_items[0]["doc_id"], "EURLEX:62018CJ0663");
+    assert_eq!(sent_items[1]["source"], "EURLEX");
+    assert_eq!(sent_items[1]["id"], "32016R0679");
+
+    // 4. Restricted HUDOC/CCDOC remain strictly rejected (403 from backend)
+    for restricted in ["HUDOC", "CCDOC"] {
+        let err_resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 204,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_law",
+                        "arguments": {
+                            "query": "article 6",
+                            "sources": [restricted]
+                        }
+                    }
+                }),
+                Some("tok_cjue"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(err_resp["result"]["isError"], true, "{err_resp}");
+        let msg = err_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("HTTP 403") && msg.contains(restricted), "{msg}");
+    }
+}

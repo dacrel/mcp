@@ -1020,6 +1020,14 @@ fn validate_doc_id_part_str(raw: &str, context: &str, field: &str) -> Result<Str
     Ok(trimmed.to_string())
 }
 
+fn normalize_unambiguous_source_alias(source: &str) -> &str {
+    if source.eq_ignore_ascii_case("CJUE") || source.eq_ignore_ascii_case("CJEU") {
+        "EURLEX"
+    } else {
+        source
+    }
+}
+
 fn validate_canonical_doc_id(raw: &str, context: &str) -> Result<String, ToolDispatchError> {
     if raw.chars().any(char::is_control) {
         return Err(ToolDispatchError::InvalidParams(format!(
@@ -1039,6 +1047,10 @@ fn validate_canonical_doc_id(raw: &str, context: &str) -> Result<String, ToolDis
     }
     validate_source_code_str(src, context, "doc_id source prefix")?;
     validate_doc_id_part_str(doc, context, "doc_id identifier")?;
+    let normalized_src = normalize_unambiguous_source_alias(src);
+    if normalized_src != src {
+        return Ok(format!("{normalized_src}:{doc}"));
+    }
     Ok(trimmed.to_string())
 }
 
@@ -1223,7 +1235,8 @@ fn parse_lookup_args(
 
     match (args.source, args.id) {
         (Some(raw_source), Some(raw_id)) => {
-            let source = validate_source_code_str(&raw_source, context, "source")?;
+            let validated_source = validate_source_code_str(&raw_source, context, "source")?;
+            let source = normalize_unambiguous_source_alias(&validated_source).to_string();
             let id = validate_doc_id_part_str(&raw_id, context, "id")?;
             Ok(LookupRequest {
                 doc_id: None,
@@ -2203,6 +2216,10 @@ fn clean_string_list(
                 if validated.eq_ignore_ascii_case("CE") || validated.eq_ignore_ascii_case("CETAT") {
                     push_unique(&mut cleaned, "JADE".to_string());
                     push_unique(&mut cleaned, "DCE".to_string());
+                } else if validated.eq_ignore_ascii_case("CJUE")
+                    || validated.eq_ignore_ascii_case("CJEU")
+                {
+                    push_unique(&mut cleaned, "EURLEX".to_string());
                 } else {
                     push_unique(&mut cleaned, validated);
                 }
@@ -5751,26 +5768,31 @@ mod tests {
             );
         }
 
-        // 2. CE / CETAT source expansion & deduplication
+        // 2. CE / CETAT and CJUE / CJEU source expansion & deduplication
         let expanded = clean_string_list(
             Some(vec![
                 "LEGI".to_string(),
                 "CE".to_string(),
                 "CETAT".to_string(),
                 "JADE".to_string(),
+                "EURLEX".to_string(),
+                "CJUE".to_string(),
+                "cjeu".to_string(),
             ]),
             "search_law",
             "sources",
         )
         .unwrap()
         .unwrap();
-        assert_eq!(expanded, vec!["LEGI", "JADE", "DCE"]);
+        assert_eq!(expanded, vec!["LEGI", "JADE", "DCE", "EURLEX"]);
 
-        // 3. Extended lookup prefixes & CE:/CETAT: rewrite
+        // 3. Extended lookup prefixes & CE:/CETAT:/CJUE:/CJEU: rewrite
         for (input, expected) in [
             ("CE:CETATEXT000034808210", "JADE:CETATEXT000034808210"),
             ("CETAT:CETATEXT000034808210", "JADE:CETATEXT000034808210"),
             ("CE:DCE_471234_20240515", "DCE:DCE_471234_20240515"),
+            ("CJUE:62018CJ0663", "EURLEX:62018CJ0663"),
+            ("cjeu:32016R0679", "EURLEX:32016R0679"),
             ("CONSTEXT000039981234", "CONSTIT:CONSTEXT000039981234"),
             ("CNILTEXT000041234567", "CNIL:CNILTEXT000041234567"),
             ("JUFITEXT000041234567", "JUFI:JUFITEXT000041234567"),
@@ -5784,6 +5806,15 @@ mod tests {
                 expected,
                 "input={input:?}"
             );
+        }
+        // Restricted & unaliased prefixes are NOT rewritten to EURLEX
+        for (input, expected) in [
+            ("CCDOC:2024-1000-QPC", "CCDOC:2024-1000-QPC"),
+            ("HUDOC:001-123456", "HUDOC:001-123456"),
+            ("CEDH:001-123456", "CEDH:001-123456"),
+            ("CC:123", "CC:123"),
+        ] {
+            assert_eq!(validate_canonical_doc_id(input, "test").unwrap(), expected);
         }
 
         // 4. Concrete sample doc_ids in search Next step cue
