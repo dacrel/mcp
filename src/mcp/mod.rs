@@ -1507,7 +1507,7 @@ mod tests {
             let legacy_med = legacy_ns_samples[2];
             let static_med = static_ns_samples[2];
             let speedup = legacy_med / static_med.max(1e-9);
-            println!(
+            eprintln!(
                 "paired_bench {name}: bytes={} legacy_med={legacy_med:.1}ns/op static_med={static_med:.1}ns/op speedup={speedup:.2}x",
                 static_bytes.len()
             );
