@@ -21,6 +21,8 @@ const MAX_DOC_ID_PART_CHARS: usize = 256;
 const MAX_LOOKUP_PATH_CHARS: usize = 1024;
 const MIN_SNIPPET_MAX_CHARS: u32 = 80;
 const MAX_SNIPPET_MAX_CHARS: u32 = 2000;
+const MIN_BODY_MAX_CHARS: usize = 500;
+const MAX_BODY_MAX_CHARS: usize = 100_000;
 /// Maximum pre-allocated initial capacity for formatted tool output strings (256 KiB),
 /// preventing OOM amplification when an upstream payload contains many tiny JSON entries.
 const MAX_FORMAT_INITIAL_CAPACITY: usize = 256 * 1024;
@@ -89,7 +91,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "search_law",
             "title": "Search French & EU Law",
-            "description": "Search French & EU law (droit français & UE): Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS/Judilibre), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU across 35 official open-data corpora. Returns titles, legal state, snippets, governing visas, and authority badges by default; set include_contents=true for full bodies.",
+            "description": "Search French & EU law (droit français & UE): Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS/Judilibre), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU across 35 official open-data corpora. Returns titles, legal state, partial snippets, governing visas, and authority badges by default; hydrate decisive doc_ids in full via get_documents_batch (or get_document) before citing, or set include_contents=true only on narrow queries (limit <= 5).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -143,7 +145,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "maxItems": 64,
                         "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                        "description": "Optional allowlist of dataset source codes to search (e.g. ['LEGI', 'CASS', 'EURLEX']). Use list_sources to discover available codes."
+                        "description": "Optional allowlist of dataset source codes to search (e.g. ['LEGI', 'CASS', 'JADE', 'DCE', 'BOFIP', 'EURLEX'] — use JADE/DCE for Conseil d'État). Use list_sources to discover available codes."
                     },
                     "exclude": {
                         "type": "array",
@@ -161,7 +163,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
                     "include_contents": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, hydrate returned hits with full canonical text bodies and archive provenance."
+                        "description": "When true, hydrate returned hits with full canonical text bodies and archive provenance (prefer get_documents_batch for selective hydration after searching to avoid oversized payloads)."
                     },
                     "include_snippets": {
                         "type": "boolean",
@@ -226,6 +228,12 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "When true, compute deterministic normative_fate (QPC constitutional review, supreme-court citations, and verified appellate review (appellate_review) vs untyped higher_court_citations; open-world rule: no_recorded_review does not imply upheld or final)."
+                    },
+                    "max_body_chars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 100000,
+                        "description": "Optional character cap on the returned document body (500 to 100000; omitted returns full text). When a long court ruling exceeds the cap, preserves the opening facts/reasoning together with the operative dispositif (PAR CES MOTIFS / DECIDE) instead of blindly truncating the tail."
                     }
                 }
             },
@@ -286,6 +294,12 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "boolean",
                         "default": false,
                         "description": "When true, compute deterministic normative_fate for returned documents (up to gateway's per-batch cap: Conseil constitutionnel QPC review for statutes and verified appellate review (appellate_review) vs untyped higher_court_citations for lower-court rulings; no_recorded_review does not imply upheld or final)."
+                    },
+                    "max_body_chars": {
+                        "type": "integer",
+                        "minimum": 500,
+                        "maximum": 100000,
+                        "description": "Optional character cap per returned document body (500 to 100000; omitted returns full text). When a long court ruling exceeds the cap, preserves the opening facts/reasoning together with the operative dispositif (PAR CES MOTIFS / DECIDE) instead of blindly truncating the tail."
                     }
                 }
             },
@@ -654,6 +668,7 @@ struct GetDocumentArgs {
     path: Option<String>,
     all: Option<bool>,
     include_fate: Option<bool>,
+    max_body_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -671,6 +686,7 @@ struct GetDocumentBatchItemArgs {
 struct GetDocumentsBatchArgs {
     items: Vec<GetDocumentBatchItemArgs>,
     include_fate: Option<bool>,
+    max_body_chars: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -843,14 +859,10 @@ async fn handle_search_law(
         )));
     }
 
-    if let Some(ref mode) = args.mode
-        && mode != "fast"
-        && mode != "hybrid"
-    {
-        return Err(ToolDispatchError::InvalidParams(format!(
-            "search_law 'mode' must be 'fast' or 'hybrid', got '{mode}'."
-        )));
-    }
+    let normalized_mode = match args.mode.as_deref() {
+        Some(raw_mode) => Some(normalize_search_mode(raw_mode)?),
+        None => None,
+    };
 
     let date = resolve_temporal_date_alias(args.date, args.as_of_date, "search_law")?;
     if let Some(ref d_from) = args.decision_date_from {
@@ -939,7 +951,7 @@ async fn handle_search_law(
     let include_contents_flag = args.include_contents == Some(true);
     let req = SearchRequest {
         query,
-        mode: args.mode,
+        mode: normalized_mode,
         date,
         decision_date_from: args.decision_date_from,
         decision_date_to: args.decision_date_to,
@@ -1059,8 +1071,46 @@ fn strip_benign_temporal_fields(obj: &mut serde_json::Map<String, Value>) {
     obj.remove("as_of_date");
 }
 
-/// Auto-infer unambiguous canonical source prefixes for bare Légifrance IDs in lookup tools,
-/// and return an actionable disambiguation hint for ambiguous bare `JURITEXT*` IDs.
+/// Normalize `search_law` `mode`, accepting comma-joined or trailing-comma forms emitted by
+/// weaker tool-calling models (e.g. `"hybrid,fast"`, `"fast,hybrid"`, `"hybrid,"`) while
+/// rejecting unknown tokens fail-closed.
+fn normalize_search_mode(raw: &str) -> Result<String, ToolDispatchError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ToolDispatchError::InvalidParams(
+            "search_law 'mode' must not contain control characters.".to_string(),
+        ));
+    }
+    let mut has_fast = false;
+    let mut has_hybrid = false;
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("fast") {
+            has_fast = true;
+        } else if token.eq_ignore_ascii_case("hybrid") {
+            has_hybrid = true;
+        } else {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "search_law 'mode' must be 'fast' or 'hybrid', got '{raw}'."
+            )));
+        }
+    }
+    if has_hybrid {
+        Ok("hybrid".to_string())
+    } else if has_fast {
+        Ok("fast".to_string())
+    } else {
+        Err(ToolDispatchError::InvalidParams(format!(
+            "search_law 'mode' must be 'fast' or 'hybrid', got '{raw}'."
+        )))
+    }
+}
+
+/// Auto-infer unambiguous canonical source prefixes for bare DILA/administrative IDs in lookup
+/// tools, normalize `CE:`/`CETAT:` prefix aliases when paired with `CETATEXT`/`DCE_` IDs, and
+/// return an actionable disambiguation hint for ambiguous bare `JURITEXT*` IDs.
 fn normalize_lookup_doc_id(raw: &str, context: &str) -> Result<String, ToolDispatchError> {
     if raw.chars().any(char::is_control) {
         return Err(ToolDispatchError::InvalidParams(format!(
@@ -1068,7 +1118,24 @@ fn normalize_lookup_doc_id(raw: &str, context: &str) -> Result<String, ToolDispa
         )));
     }
     let trimmed = raw.trim();
-    if !trimmed.contains(':') && !trimmed.is_empty() {
+    if let Some((src, doc)) = trimmed.split_once(':') {
+        let src_t = src.trim();
+        let doc_t = doc.trim();
+        if !src_t.is_empty()
+            && !doc_t.is_empty()
+            && (src_t.eq_ignore_ascii_case("CE") || src_t.eq_ignore_ascii_case("CETAT"))
+        {
+            let doc_upper = doc_t.to_ascii_uppercase();
+            if doc_upper.starts_with("CETATEXT") {
+                return validate_canonical_doc_id(&format!("JADE:{doc_t}"), context);
+            }
+            if doc_upper.starts_with("DCE_") {
+                return validate_canonical_doc_id(&format!("DCE:{doc_t}"), context);
+            }
+        }
+        return validate_canonical_doc_id(trimmed, context);
+    }
+    if !trimmed.is_empty() {
         let upper = trimmed.to_ascii_uppercase();
         if upper.starts_with("JURITEXT") {
             return Err(ToolDispatchError::InvalidParams(format!(
@@ -1083,6 +1150,20 @@ fn normalize_lookup_doc_id(raw: &str, context: &str) -> Result<String, ToolDispa
             Some("JADE")
         } else if upper.starts_with("KALIARTI") || upper.starts_with("KALITEXT") {
             Some("KALI")
+        } else if upper.starts_with("CONSTEXT") {
+            Some("CONSTIT")
+        } else if upper.starts_with("CNILTEXT") {
+            Some("CNIL")
+        } else if upper.starts_with("JUFITEXT") {
+            Some("JUFI")
+        } else if upper.starts_with("JORFDOLE") {
+            Some("DOLE")
+        } else if upper.starts_with("DCE_") {
+            Some("DCE")
+        } else if upper.starts_with("DCA_") {
+            Some("DCA")
+        } else if upper.starts_with("DTA_") {
+            Some("DTA")
         } else {
             None
         };
@@ -1159,6 +1240,20 @@ fn parse_lookup_args(
     }
 }
 
+fn validate_max_body_chars(
+    raw: Option<usize>,
+    context: &str,
+) -> Result<Option<usize>, ToolDispatchError> {
+    if let Some(max_chars) = raw
+        && !(MIN_BODY_MAX_CHARS..=MAX_BODY_MAX_CHARS).contains(&max_chars)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "{context} 'max_body_chars' must be between {MIN_BODY_MAX_CHARS} and {MAX_BODY_MAX_CHARS}, got {max_chars}."
+        )));
+    }
+    Ok(raw)
+}
+
 async fn handle_get_document(
     client: &ApiClient,
     bearer_token: Option<&str>,
@@ -1172,13 +1267,20 @@ async fn handle_get_document(
         ToolDispatchError::InvalidParams(format!("Invalid get_document arguments: {e}"))
     })?;
 
-    let req = parse_lookup_args(args, "get_document")?;
+    let max_body_chars = validate_max_body_chars(args.max_body_chars, "get_document")?;
+    let req = parse_lookup_args(
+        GetDocumentArgs {
+            max_body_chars: None,
+            ..args
+        },
+        "get_document",
+    )?;
     let target_label = req.display_label();
 
     match client.lookup(bearer_token, request_id, &req).await {
         Ok(resp) => match resp.data {
             LookupOutcome::Found(value) => {
-                let text = format_lookup_response(&req, &value, &resp.meta);
+                let text = format_lookup_response_bounded(&req, &value, &resp.meta, max_body_chars);
                 Ok(tool_ok(text, value))
             }
             LookupOutcome::Ambiguous(amb) => {
@@ -1317,6 +1419,7 @@ async fn handle_get_documents_batch(
     let args: GetDocumentsBatchArgs = serde_json::from_value(raw_args).map_err(|e| {
         ToolDispatchError::InvalidParams(format!("Invalid get_documents_batch arguments: {e}"))
     })?;
+    let max_body_chars = validate_max_body_chars(args.max_body_chars, "get_documents_batch")?;
 
     if args.items.is_empty() || args.items.len() > 25 {
         return Err(ToolDispatchError::InvalidParams(format!(
@@ -1344,6 +1447,7 @@ async fn handle_get_documents_batch(
                 path: item.path,
                 all: item.all,
                 include_fate: None,
+                max_body_chars: None,
             },
             &context,
         ) {
@@ -1395,7 +1499,8 @@ async fn handle_get_documents_batch(
                     &mut resp.data,
                 );
             }
-            let text = format_batch_lookup_response(&req, &resp.data, &resp.meta);
+            let text =
+                format_batch_lookup_response_bounded(&req, &resp.data, &resp.meta, max_body_chars);
             Ok(tool_ok(text, resp.data))
         }
         Err(err) => Ok(tool_err_from_api(err)),
@@ -2083,14 +2188,29 @@ fn clean_string_list(
                     "{context}: '{field}' must not exceed {MAX_SOURCE_LIST_ITEMS} entries."
                 )));
             }
-            let mut cleaned = Vec::with_capacity(items.len());
+            let mut cleaned: Vec<String> = Vec::with_capacity(items.len());
+            let push_unique = |out: &mut Vec<String>, code: String| {
+                if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&code)) {
+                    out.push(code);
+                }
+            };
             for item in items {
                 let validated = validate_source_code_str(&item, context, field).map_err(|_| {
                     ToolDispatchError::InvalidParams(format!(
                         "{context}: invalid source code '{item}' in '{field}' (must be 1..={MAX_SOURCE_CHARS} ASCII [A-Za-z0-9_-] characters; call list_sources to inspect valid codes)."
                     ))
                 })?;
-                cleaned.push(validated);
+                if validated.eq_ignore_ascii_case("CE") || validated.eq_ignore_ascii_case("CETAT") {
+                    push_unique(&mut cleaned, "JADE".to_string());
+                    push_unique(&mut cleaned, "DCE".to_string());
+                } else {
+                    push_unique(&mut cleaned, validated);
+                }
+            }
+            if cleaned.len() > MAX_SOURCE_LIST_ITEMS {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "{context}: '{field}' must not exceed {MAX_SOURCE_LIST_ITEMS} entries after alias expansion."
+                )));
             }
             Ok(Some(cleaned))
         }
@@ -2168,9 +2288,33 @@ fn format_search_response(
                 format_hit_item(&mut out, idx + 1, item);
             }
             if !include_contents {
-                out.push_str(
-                    "\nNext step: Snippets are truncated previews; hydrate decisive doc_ids (and key Visas) in full in one get_documents_batch call before citing.\n",
-                );
+                let sample_ids: Vec<String> = items
+                    .iter()
+                    .filter_map(|item| {
+                        let obj = item.as_object()?;
+                        if let Some(did) = str_field(obj, "doc_id") {
+                            Some(did.to_string())
+                        } else if let (Some(s), Some(i)) =
+                            (str_field(obj, "source"), str_field(obj, "id"))
+                        {
+                            Some(format!("{s}:{i}"))
+                        } else {
+                            None
+                        }
+                    })
+                    .take(3)
+                    .collect();
+                if sample_ids.is_empty() {
+                    out.push_str(
+                        "\nNext step: Snippets are truncated previews; hydrate decisive doc_ids (and key Visas) in full in one get_documents_batch call before citing.\n",
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "\nNext step: Snippets are truncated previews; hydrate decisive doc_ids (e.g. {}) and key Visas in full in one get_documents_batch call before citing.",
+                        sample_ids.join(", ")
+                    );
+                }
             }
         }
         Some(_) => {
@@ -2317,34 +2461,49 @@ fn format_hit_item(out: &mut String, rank: usize, item: &Value) {
     }
 
     if let Some(visas) = obj.get("cited_authorities").and_then(Value::as_array) {
-        let mut wrote_visas = false;
-        for visa in visas {
-            let Some(vobj) = visa.as_object() else {
-                continue;
-            };
-            let title = str_field(vobj, "title");
-            let doc_id = str_field(vobj, "doc_id");
-            let label = match (title, doc_id) {
-                (Some(t), Some(d)) => format!("{t} ({d})"),
-                (Some(t), None) => t.to_string(),
-                (None, Some(d)) => d.to_string(),
-                (None, None) => continue,
-            };
-            if !wrote_visas {
-                out.push_str("   Visas: ");
-                wrote_visas = true;
-            } else {
-                out.push_str(" | ");
-            }
-            out.push_str(&label);
-        }
-        if wrote_visas {
-            out.push('\n');
-        }
+        format_visas_line(out, visas, "   ");
     }
 }
 
+fn format_visas_line(out: &mut String, visas: &[Value], indent: &str) {
+    let mut wrote_visas = false;
+    for visa in visas {
+        let Some(vobj) = visa.as_object() else {
+            continue;
+        };
+        let title = str_field(vobj, "title");
+        let doc_id = str_field(vobj, "doc_id");
+        let label = match (title, doc_id) {
+            (Some(t), Some(d)) => format!("{t} ({d})"),
+            (Some(t), None) => t.to_string(),
+            (None, Some(d)) => d.to_string(),
+            (None, None) => continue,
+        };
+        if !wrote_visas {
+            out.push_str(indent);
+            out.push_str("Visas: ");
+            wrote_visas = true;
+        } else {
+            out.push_str(" | ");
+        }
+        out.push_str(&label);
+    }
+    if wrote_visas {
+        out.push('\n');
+    }
+}
+
+#[cfg(test)]
 fn format_lookup_response(req: &LookupRequest, value: &Value, meta: &ResponseMetadata) -> String {
+    format_lookup_response_bounded(req, value, meta, None)
+}
+
+fn format_lookup_response_bounded(
+    req: &LookupRequest,
+    value: &Value,
+    meta: &ResponseMetadata,
+    max_body_chars: Option<usize>,
+) -> String {
     let docs_opt = value
         .get("documents")
         .or_else(|| value.get("results"))
@@ -2374,12 +2533,12 @@ fn format_lookup_response(req: &LookupRequest, value: &Value, meta: &ResponseMet
                 out.push_str("\n---\n");
             }
             out.push('\n');
-            format_canonical_document(&mut out, doc);
+            format_canonical_document_with_limit(&mut out, doc, max_body_chars);
         }
     } else if let Some(doc) = value.get("document").filter(|v| v.is_object()) {
-        format_canonical_document(&mut out, doc);
+        format_canonical_document_with_limit(&mut out, doc, max_body_chars);
     } else if value.is_object() {
-        format_canonical_document(&mut out, value);
+        format_canonical_document_with_limit(&mut out, value, max_body_chars);
         fate_rendered = value.get("normative_fate").and_then(Value::as_object).is_some();
     } else {
         out.push_str(&serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()));
@@ -2396,10 +2555,20 @@ fn format_lookup_response(req: &LookupRequest, value: &Value, meta: &ResponseMet
     out
 }
 
+#[cfg(test)]
 fn format_batch_lookup_response(
     req: &BatchLookupRequest,
     value: &Value,
     meta: &ResponseMetadata,
+) -> String {
+    format_batch_lookup_response_bounded(req, value, meta, None)
+}
+
+fn format_batch_lookup_response_bounded(
+    req: &BatchLookupRequest,
+    value: &Value,
+    meta: &ResponseMetadata,
+    max_body_chars: Option<usize>,
 ) -> String {
     let results = value.get("results").and_then(Value::as_array);
 
@@ -2493,11 +2662,11 @@ fn format_batch_lookup_response(
                                     if doc_i > 0 {
                                         out.push_str("\n---\n");
                                     }
-                                    format_canonical_document(&mut out, doc);
+                                    format_canonical_document_with_limit(&mut out, doc, max_body_chars);
                                 }
                             }
                         } else if let Some(doc) = item.get("document").filter(|v| v.is_object()) {
-                            format_canonical_document(&mut out, doc);
+                            format_canonical_document_with_limit(&mut out, doc, max_body_chars);
                         } else {
                             out.push_str(
                                 &serde_json::to_string_pretty(item)
@@ -2607,7 +2776,11 @@ fn append_attribution_value(out: &mut String, attr: Option<&Value>) {
     }
 }
 
-fn format_canonical_document(out: &mut String, doc: &Value) {
+fn format_canonical_document_with_limit(
+    out: &mut String,
+    doc: &Value,
+    max_body_chars: Option<usize>,
+) {
     let Some(obj) = doc.as_object() else {
         let _ = writeln!(out, "{doc}");
         return;
@@ -2653,11 +2826,268 @@ fn format_canonical_document(out: &mut String, doc: &Value) {
     if let Some(fate) = obj.get("normative_fate").and_then(Value::as_object) {
         format_normative_fate_section(out, fate);
     }
+    if let Some(visas) = obj.get("cited_authorities").and_then(Value::as_array) {
+        format_visas_line(out, visas, "");
+    }
     if let Some(body) = str_field(obj, "body") {
+        if body.chars().count() > 2000
+            && let Some(preview) = extract_dispositif_preview(body)
+        {
+            let _ = writeln!(out, "Dispositif: {preview}");
+        }
         out.push_str("\n---\n");
-        out.push_str(body);
+        if let Some(cap) = max_body_chars {
+            let truncated = truncate_body_preserving_dispositif(body, cap);
+            out.push_str(&truncated);
+        } else {
+            out.push_str(body);
+        }
         out.push('\n');
     }
+}
+
+fn char_boundary_prefix_word(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 || s.is_empty() {
+        return "";
+    }
+    let Some((byte_end, _)) = s.char_indices().nth(max_chars) else {
+        return s;
+    };
+    let slice = &s[..byte_end];
+    if let Some(ws) = slice.rfind(char::is_whitespace)
+        && slice.len().saturating_sub(ws) <= 80
+        && ws > slice.len() / 2
+    {
+        return slice[..ws].trim_end();
+    }
+    slice.trim_end()
+}
+
+fn char_boundary_suffix_word(s: &str, max_chars: usize) -> &str {
+    if max_chars == 0 || s.is_empty() {
+        return "";
+    }
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s;
+    }
+    let start_char = total.saturating_sub(max_chars);
+    let byte_start = s
+        .char_indices()
+        .nth(start_char)
+        .map(|(idx, _)| idx)
+        .unwrap_or(0);
+    let slice = &s[byte_start..];
+    if let Some(ws) = slice.find(char::is_whitespace)
+        && ws <= 80
+        && ws + 1 < slice.len()
+    {
+        return slice[ws..].trim_start();
+    }
+    slice.trim_start()
+}
+
+fn has_valid_marker_boundaries(haystack: &str, pos: usize, len: usize) -> bool {
+    let before_ok = pos == 0
+        || !haystack[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+    let end = pos + len;
+    let after_ok = end >= haystack.len()
+        || !haystack[end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+    before_ok && after_ok
+}
+
+fn find_last_operative_marker(
+    haystack: &str,
+    needle: &str,
+    require_operative_follower: bool,
+) -> Option<usize> {
+    for (pos, matched) in haystack.rmatch_indices(needle) {
+        if !has_valid_marker_boundaries(haystack, pos, matched.len()) {
+            continue;
+        }
+        if require_operative_follower {
+            let after_trimmed = haystack[pos + matched.len()..].trim_start();
+            let valid_follower = after_trimmed.is_empty()
+                || after_trimmed.starts_with([':', ',', '\n', '\r', '-', '.'])
+                || after_trimmed.starts_with("la cour")
+                || after_trimmed.starts_with("le tribunal")
+                || after_trimmed.starts_with("rejet")
+                || after_trimmed.starts_with("casse")
+                || after_trimmed.starts_with("annul")
+                || after_trimmed.starts_with("statuant")
+                || after_trimmed.starts_with("confirme")
+                || after_trimmed.starts_with("infirme")
+                || after_trimmed.starts_with("article");
+            if !valid_follower {
+                continue;
+            }
+        }
+        return Some(pos);
+    }
+    None
+}
+
+/// Locate the byte range `(start, end)` of the operative `dispositif` section (`PAR CES MOTIFS`,
+/// `DÉCIDE`, `ORDONNE`, etc.) in a court or constitutional ruling, stopping before any appended
+/// `MOYEN ANNEXE` pleadings.
+fn find_operative_dispositif_span(body: &str) -> Option<(usize, usize)> {
+    if body.is_empty() {
+        return None;
+    }
+    // `to_ascii_lowercase` preserves UTF-8 byte lengths and char boundaries 1:1 with `body`.
+    let ascii_lower = body.to_ascii_lowercase();
+    let annex_floor = body.len() / 4;
+    let mut effective_end = body.len();
+    for annex_needle in [
+        "moyen annexe",
+        "moyens annexes",
+        "moyen annexé",
+        "moyens annexés",
+        "moyen produit par",
+        "moyens produits par",
+    ] {
+        for (pos, matched) in ascii_lower.match_indices(annex_needle) {
+            if pos > annex_floor
+                && pos < effective_end
+                && has_valid_marker_boundaries(&ascii_lower, pos, matched.len())
+            {
+                effective_end = pos;
+                break;
+            }
+        }
+    }
+
+    let body_scope = &body[..effective_end];
+    let lower_scope = &ascii_lower[..effective_end];
+    let mut best_start: Option<usize> = None;
+
+    for needle in [
+        "par ces motifs",
+        "p a r   c e s   m o t i f s",
+        "p a r  c e s  m o t i f s",
+    ] {
+        if let Some(pos) = find_last_operative_marker(lower_scope, needle, true) {
+            best_start = Some(best_start.map_or(pos, |cur| cur.max(pos)));
+        }
+    }
+
+    // Match administrative/constitutional headings strictly in uppercase so body prose ("a décidé")
+    // is never misclassified as the operative section.
+    for needle in [
+        "DÉCIDE",
+        "DECIDE",
+        "D É C I D E",
+        "D E C I D E",
+        "ORDONNE",
+        "O R D O N N E",
+        "DISPOSITIF",
+    ] {
+        if let Some(pos) = find_last_operative_marker(body_scope, needle, false) {
+            let after_trimmed = body_scope[pos + needle.len()..].trim_start();
+            if after_trimmed.is_empty()
+                || after_trimmed.starts_with([':', '\n', '\r', '-'])
+                || after_trimmed.starts_with("Article")
+            {
+                best_start = Some(best_start.map_or(pos, |cur| cur.max(pos)));
+            }
+        }
+    }
+
+    best_start.map(|start| (start, effective_end))
+}
+
+fn extract_dispositif_preview(body: &str) -> Option<String> {
+    let (start, end) = find_operative_dispositif_span(body)?;
+    let raw = body[start..end].trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let mut collapsed = String::with_capacity(284);
+    let mut char_count = 0usize;
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let is_ws = ch.is_whitespace();
+        if is_ws {
+            if !prev_ws && char_count > 0 {
+                if char_count >= 280 {
+                    collapsed.push_str("...");
+                    break;
+                }
+                collapsed.push(' ');
+                char_count += 1;
+            }
+        } else {
+            if char_count >= 280 {
+                collapsed.push_str("...");
+                break;
+            }
+            collapsed.push(ch);
+            char_count += 1;
+        }
+        prev_ws = is_ws;
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Truncate a document body to `max_chars` while preserving the operative `dispositif` on court
+/// rulings (or head+tail on long statutes/doctrine) instead of blindly slicing off the ending.
+fn truncate_body_preserving_dispositif(body: &str, max_chars: usize) -> String {
+    let total_chars = body.chars().count();
+    if total_chars <= max_chars {
+        return body.to_string();
+    }
+
+    if let Some((op_start, op_end)) = find_operative_dispositif_span(body) {
+        let op_slice = body[op_start..op_end].trim();
+        if !op_slice.is_empty() {
+            let op_budget = (max_chars * 2 / 5).max(200).min(max_chars / 2);
+            let op_kept = char_boundary_prefix_word(op_slice, op_budget);
+            let op_kept_chars = op_kept.chars().count();
+            let marker_reserve = 72usize;
+            let head_budget = max_chars
+                .saturating_sub(op_kept_chars)
+                .saturating_sub(marker_reserve)
+                .max(120);
+            let head = char_boundary_prefix_word(body, head_budget);
+            if head.len() < op_start {
+                let head_chars = head.chars().count();
+                let omitted = total_chars.saturating_sub(head_chars.saturating_add(op_kept_chars));
+                let shown = head_chars.saturating_add(op_kept_chars);
+                return format!(
+                    "{head}\n\n[... {omitted} chars omitted; operative dispositif preserved ...]\n\n{op_kept}\n[TRUNCATED: {shown}/{total_chars} chars]"
+                );
+            }
+        }
+    }
+
+    let head_budget = (max_chars * 70) / 100;
+    let tail_budget = (max_chars * 22) / 100;
+    let head = char_boundary_prefix_word(body, head_budget);
+    let tail = char_boundary_suffix_word(body, tail_budget);
+    if !tail.is_empty() && head.len() < body.len().saturating_sub(tail.len()) {
+        let head_chars = head.chars().count();
+        let tail_chars = tail.chars().count();
+        let omitted = total_chars.saturating_sub(head_chars.saturating_add(tail_chars));
+        let shown = head_chars.saturating_add(tail_chars);
+        return format!(
+            "{head}\n\n[... {omitted} chars omitted ...]\n\n{tail}\n[TRUNCATED: {shown}/{total_chars} chars]"
+        );
+    }
+
+    let prefix = char_boundary_prefix_word(body, max_chars);
+    let shown = prefix.chars().count();
+    format!("{prefix}\n[TRUNCATED: {shown}/{total_chars} chars]")
 }
 
 fn format_graph_response(
@@ -5294,5 +5724,139 @@ mod tests {
                 "expected InvalidParams for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn crfpa_ergonomics_mode_aliases_source_expansion_prefixes_and_dispositif_truncation() {
+        // 1. search_law mode normalization
+        for (raw, expected) in [
+            ("fast", "fast"),
+            ("hybrid", "hybrid"),
+            ("hybrid,", "hybrid"),
+            ("hybrid,fast", "hybrid"),
+            ("fast,hybrid", "hybrid"),
+            ("fast,", "fast"),
+            ("fast, fast", "fast"),
+            ("HYBRID", "hybrid"),
+        ] {
+            assert_eq!(normalize_search_mode(raw).unwrap(), expected, "raw={raw:?}");
+        }
+        for bad_mode in ["", ",", " , ", "semantic", "hybrid,bogus", "fast\nhybrid"] {
+            assert!(
+                matches!(
+                    normalize_search_mode(bad_mode),
+                    Err(ToolDispatchError::InvalidParams(_))
+                ),
+                "expected InvalidParams for mode={bad_mode:?}"
+            );
+        }
+
+        // 2. CE / CETAT source expansion & deduplication
+        let expanded = clean_string_list(
+            Some(vec![
+                "LEGI".to_string(),
+                "CE".to_string(),
+                "CETAT".to_string(),
+                "JADE".to_string(),
+            ]),
+            "search_law",
+            "sources",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(expanded, vec!["LEGI", "JADE", "DCE"]);
+
+        // 3. Extended lookup prefixes & CE:/CETAT: rewrite
+        for (input, expected) in [
+            ("CE:CETATEXT000034808210", "JADE:CETATEXT000034808210"),
+            ("CETAT:CETATEXT000034808210", "JADE:CETATEXT000034808210"),
+            ("CE:DCE_471234_20240515", "DCE:DCE_471234_20240515"),
+            ("CONSTEXT000039981234", "CONSTIT:CONSTEXT000039981234"),
+            ("CNILTEXT000041234567", "CNIL:CNILTEXT000041234567"),
+            ("JUFITEXT000041234567", "JUFI:JUFITEXT000041234567"),
+            ("JORFDOLE000045123456", "DOLE:JORFDOLE000045123456"),
+            ("DCE_471234_20240515", "DCE:DCE_471234_20240515"),
+            ("DCA_23PA01234_20240610", "DCA:DCA_23PA01234_20240610"),
+            ("DTA_2204567_20240612", "DTA:DTA_2204567_20240612"),
+        ] {
+            assert_eq!(
+                normalize_lookup_doc_id(input, "test").unwrap(),
+                expected,
+                "input={input:?}"
+            );
+        }
+
+        // 4. Concrete sample doc_ids in search Next step cue
+        let search_payload = json!({
+            "results": [
+                { "doc_id": "LEGI:LEGIARTI000032041571", "title": "Art. 1240", "snippet": "..." },
+                { "doc_id": "CASS:JURITEXT000045678901", "title": "Civ. 2e", "snippet": "..." }
+            ]
+        });
+        let search_text = format_search_response(
+            "responsabilité",
+            &search_payload,
+            &ResponseMetadata::default(),
+            false,
+        );
+        assert!(
+            search_text.contains("LEGI:LEGIARTI000032041571")
+                && search_text.contains("CASS:JURITEXT000045678901")
+                && search_text.contains("get_documents_batch"),
+            "{search_text}"
+        );
+
+        // 5. Dispositif-preserving truncation on CASS (with MOYEN ANNEXE), JADE (ignoring lowercase "a décidé"), and LEGI head+tail
+        let cass_body = format!(
+            "Faits et procédure : éà€ — {}\nPAR CES MOTIFS : CASSE ET ANNULE dans toutes ses dispositions l'arrêt rendu entre les parties.\nMOYEN ANNEXE au présent arrêt : {}",
+            "Attendu que la cour d'appel a statué sur le préjudice. ".repeat(60),
+            "Moyen produit par la SCP X... ".repeat(80),
+        );
+        let cass_trunc = truncate_body_preserving_dispositif(&cass_body, 900);
+        assert!(
+            cass_trunc.contains("Faits et procédure")
+                && cass_trunc.contains("PAR CES MOTIFS : CASSE ET ANNULE")
+                && cass_trunc.contains("operative dispositif preserved")
+                && !cass_trunc.contains("Moyen produit par la SCP X"),
+            "{cass_trunc}"
+        );
+
+        let jade_body = format!(
+            "Vu la requête : la cour administrative d'appel a décidé que le contrat était nul. {}\nDECIDE : Article 1er - La décision du ministre est annulée.",
+            "Considérant les éléments du dossier fiscal et comptable. ".repeat(60),
+        );
+        let jade_trunc = truncate_body_preserving_dispositif(&jade_body, 900);
+        assert!(
+            jade_trunc.contains("DECIDE : Article 1er - La décision du ministre est annulée.")
+                && jade_trunc.contains("operative dispositif preserved"),
+            "{jade_trunc}"
+        );
+
+        let legi_body = format!(
+            "Alinéa 1er — Principe général de responsabilité.\n{}\nAlinéa final — Disposition d'ordre public in fine.",
+            "Sous réserve des dispositions particulières prévues par le présent code. ".repeat(60),
+        );
+        let legi_trunc = truncate_body_preserving_dispositif(&legi_body, 800);
+        assert!(
+            legi_trunc.contains("Alinéa 1er")
+                && legi_trunc.contains("Alinéa final — Disposition d'ordre public in fine.")
+                && legi_trunc.contains("[TRUNCATED:"),
+            "{legi_trunc}"
+        );
+
+        // 6. format_canonical_document_with_limit surfaces Dispositif preview & Visas on long rulings
+        let long_doc = json!({
+            "doc_id": "JADE:CETATEXT000034808210",
+            "source": "JADE",
+            "id": "CETATEXT000034808210",
+            "title": "Conseil d'État, 2022",
+            "cited_authorities": [{ "doc_id": "LEGI:LEGIARTI000042915265", "title": "CGCT L2333-76" }],
+            "body": jade_body,
+        });
+        let mut rendered = String::new();
+        format_canonical_document_with_limit(&mut rendered, &long_doc, None);
+        assert!(rendered.contains("Visas: CGCT L2333-76 (LEGI:LEGIARTI000042915265)"), "{rendered}");
+        assert!(rendered.contains("Dispositif: DECIDE : Article 1er"), "{rendered}");
+        assert!(!rendered.contains("[TRUNCATED:"), "{rendered}");
     }
 }

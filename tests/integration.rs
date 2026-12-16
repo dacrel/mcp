@@ -245,6 +245,21 @@ async fn mock_search(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    if body.get("query").and_then(Value::as_str) == Some("trigger_unknown_source_422") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [("x-request-id", "req_src_422")],
+            Json(json!({
+                "error": {
+                    "code": "validation_error",
+                    "message": "Unknown legal dataset source \"FOO\". Call GET /v1/sources to list valid source codes (e.g. LEGI, CASS, JADE, EURLEX).",
+                    "request_id": "req_src_422"
+                }
+            })),
+        )
+            .into_response();
+    }
+
     if body.get("query").and_then(Value::as_str) == Some("cass_visas_query") {
         let mut cass_hit = json!({
             "rank": 1,
@@ -401,6 +416,41 @@ async fn mock_lookup(
     };
     let path = body.get("path").and_then(Value::as_str);
     let all = body.get("all").and_then(Value::as_bool).unwrap_or(false);
+
+    if id == "LONG_RULING" {
+        let long_body = format!(
+            "Faits et procédure : {}\nPAR CES MOTIFS : REJETTE le pourvoi et condamne aux dépens.\nMOYEN ANNEXE au présent arrêt : {}",
+            "Attendu que le demandeur invoque un moyen unique tiré de la violation de la loi. ".repeat(65),
+            "Moyen produit par le cabinet Z. ".repeat(80),
+        );
+        return (
+            StatusCode::OK,
+            [("x-request-id", "req_lookup_long")],
+            Json(json!({
+                "request_id": "req_lookup_long",
+                "documents": [
+                    {
+                        "doc_id": format!("{source}:{id}"),
+                        "source": source,
+                        "id": id,
+                        "path": "cass/global/2023/LONG_RULING.xml",
+                        "archive": "CASS_2026.tar.gz",
+                        "publication": "Bulletin",
+                        "kind": "ARRET",
+                        "title": "Cour de cassation — Long ruling",
+                        "body": long_body,
+                        "date_start": "2023-03-15",
+                        "date_end": null,
+                        "state": "PUBLIE",
+                        "record_sha256": "sha_long",
+                        "attribution": "Source : DILA — CASS, Licence Ouverte 2.0",
+                        "official_url": "https://www.legifrance.gouv.fr/juri/id/LONG_RULING"
+                    }
+                ]
+            })),
+        )
+            .into_response();
+    }
 
     if id == "MISSING_ID" {
         return (
@@ -586,7 +636,39 @@ async fn mock_documents_batch(
                 .into_response();
         }
 
-        if id == "MISSING_ID" {
+        if id == "LONG_RULING" {
+            let long_body = format!(
+                "Faits et procédure : {}\nPAR CES MOTIFS : REJETTE le pourvoi et condamne aux dépens.\nMOYEN ANNEXE au présent arrêt : {}",
+                "Attendu que le demandeur invoque un moyen unique tiré de la violation de la loi. ".repeat(65),
+                "Moyen produit par le cabinet Z. ".repeat(80),
+            );
+            charged_docs += 1;
+            results.push(json!({
+                "index": index,
+                "source": source,
+                "id": id,
+                "status": "ok",
+                "documents": [
+                    {
+                        "doc_id": format!("{source}:{id}"),
+                        "source": source,
+                        "id": id,
+                        "path": "cass/global/2023/LONG_RULING.xml",
+                        "archive": "CASS_2026.tar.gz",
+                        "publication": "Bulletin",
+                        "kind": "ARRET",
+                        "title": "Cour de cassation — Long ruling",
+                        "body": long_body,
+                        "date_start": "2023-03-15",
+                        "date_end": null,
+                        "state": "PUBLIE",
+                        "record_sha256": "sha_long",
+                        "attribution": "Source : DILA — CASS, Licence Ouverte 2.0",
+                        "official_url": "https://www.legifrance.gouv.fr/juri/id/LONG_RULING"
+                    }
+                ]
+            }));
+        } else if id == "MISSING_ID" {
             results.push(json!({
                 "index": index,
                 "source": source,
@@ -10503,4 +10585,179 @@ async fn ergonomics_prefix_inference_fail_soft_batch_benign_date_and_hydration_n
     assert!(batch_403["result"].get("structuredContent").is_none());
     let text_403 = batch_403["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text_403.contains("HTTP 403") && text_403.contains("HUDOC"), "{text_403}");
+}
+
+#[tokio::test]
+async fn crfpa_mode_normalization_ce_alias_422_hint_and_max_body_chars_dispositif() {
+    let (api_url, mock_state) = start_mock_api().await;
+    let client = ApiClient::new(&api_url, Duration::from_secs(10)).unwrap();
+    let server = McpServer::new(client);
+
+    // 1. Comma-joined & trailing-comma modes normalize cleanly without INVALID_PARAMS
+    for (raw_mode, expected_mode) in [
+        ("hybrid,", "hybrid"),
+        ("hybrid,fast", "hybrid"),
+        ("fast,hybrid", "hybrid"),
+        ("fast,", "fast"),
+    ] {
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "search_law",
+                        "arguments": {
+                            "query": "article 1240 code civil",
+                            "mode": raw_mode,
+                            "sources": ["LEGI", "CE", "CETAT"]
+                        }
+                    }
+                }),
+                Some("tok_crfpa"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "{raw_mode}: {resp}");
+        let req_body = mock_state.last_request().unwrap().body.unwrap();
+        assert_eq!(req_body["mode"], expected_mode);
+        assert_eq!(req_body["sources"], json!(["LEGI", "JADE", "DCE"]));
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("Next step:") && text.contains("LEGI:LEGIARTI000032041571"),
+            "{text}"
+        );
+    }
+
+    // 2. HTTP 422 Unknown legal dataset source surfaces actionable MCP hint
+    let err_422 = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_law",
+                    "arguments": { "query": "trigger_unknown_source_422" }
+                }
+            }),
+            Some("tok_crfpa"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(err_422["result"]["isError"], true);
+    let err_text = err_422["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_text.contains("HTTP 422") && err_text.contains("JADE or DCE for Conseil d'État"),
+        "{err_text}"
+    );
+
+    // 3. CE:CETATEXT... prefix rewrite in get_document + max_body_chars dispositif preservation
+    let ce_doc = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_document",
+                    "arguments": { "doc_id": "CE:CETATEXT000034808210" }
+                }
+            }),
+            Some("tok_crfpa"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(ce_doc["result"]["isError"], false);
+    assert_eq!(
+        mock_state.last_request().unwrap().body.unwrap()["doc_id"],
+        "JADE:CETATEXT000034808210"
+    );
+
+    let long_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 103,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_document",
+                    "arguments": { "doc_id": "CASS:LONG_RULING", "max_body_chars": 900 }
+                }
+            }),
+            Some("tok_crfpa"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(long_resp["result"]["isError"], false);
+    let long_text = long_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        long_text.contains("Dispositif: PAR CES MOTIFS : REJETTE le pourvoi")
+            && long_text.contains("PAR CES MOTIFS : REJETTE le pourvoi et condamne aux dépens.")
+            && long_text.contains("operative dispositif preserved")
+            && !long_text.contains("Moyen produit par le cabinet Z"),
+        "{long_text}"
+    );
+    // structuredContent preserves full upstream body untouched
+    let raw_body = long_resp["result"]["structuredContent"]["documents"][0]["body"]
+        .as_str()
+        .unwrap();
+    assert!(raw_body.contains("Moyen produit par le cabinet Z"));
+
+    // 4. get_documents_batch with max_body_chars applies dispositif-preserving truncation per item
+    let batch_long = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 105,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_documents_batch",
+                    "arguments": {
+                        "items": [{ "doc_id": "CASS:LONG_RULING" }],
+                        "max_body_chars": 900
+                    }
+                }
+            }),
+            Some("tok_crfpa"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(batch_long["result"]["isError"], false);
+    let batch_long_text = batch_long["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        batch_long_text.contains("PAR CES MOTIFS : REJETTE le pourvoi")
+            && batch_long_text.contains("operative dispositif preserved"),
+        "{batch_long_text}"
+    );
+
+    // Out-of-bounds max_body_chars rejected locally (-32602)
+    for bad_cap in [499, 100_001] {
+        let bad_resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 104,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "get_documents_batch",
+                        "arguments": {
+                            "items": [{ "doc_id": "LEGI:LEGIARTI000032041571" }],
+                            "max_body_chars": bad_cap
+                        }
+                    }
+                }),
+                Some("tok_crfpa"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(bad_resp["error"]["code"], -32602);
+    }
 }

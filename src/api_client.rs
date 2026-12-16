@@ -438,14 +438,23 @@ impl ApiError {
                 code,
                 message,
                 request_id,
-            } => format_error_details(
-                &format!("Invalid request (HTTP {status})"),
-                code.as_deref(),
-                message,
-                request_id.as_deref(),
-                None,
-                None,
-            ),
+            } => {
+                let hint = if message.contains("Unknown legal dataset source") {
+                    Some(
+                        "Call list_sources to inspect valid dataset codes (use JADE or DCE for Conseil d'État rather than CE/CETAT, CASS/INCA/JUDICC/JUDILIBRE for judicial courts, LEGI/JORF for codes/laws, BOFIP for tax).",
+                    )
+                } else {
+                    None
+                };
+                format_error_details(
+                    &format!("Invalid request (HTTP {status})"),
+                    code.as_deref(),
+                    message,
+                    request_id.as_deref(),
+                    None,
+                    hint,
+                )
+            }
             ApiError::RateLimited {
                 code,
                 message,
