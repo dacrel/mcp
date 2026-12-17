@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.dacrel/legal-search",
   "title": "Dacrel — Droit français & UE, à date et vérifiable",
-  "description": "Official French & EU legal search, citation check, and diff across 35 official open-data corpora.",
-  "version": "0.1.0",
+  "description": "French & EU law at any date: 35 official sources, citation checks, in-force status, version diffs.",
+  "version": "0.1.1",
   "websiteUrl": "https://dacrel.com/fiabilite",
   "repository": {
     "url": "https://github.com/dacrel/mcp",
