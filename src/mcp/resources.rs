@@ -247,7 +247,7 @@ Pass `include_fate: true` on `get_document`, `check_in_force`, or `get_citations
 
 - Identifiers use `SOURCE:ID` (e.g. `LEGI:LEGIARTI000032041571`, `CASS:JURITEXT000045678901`, `EURLEX:32016R0679`).
 - Pass `date` / `as_of_date` (`YYYY-MM-DD`) whenever a question depends on law in force on a specific date.
-- Always cite the exact `doc_id`, effective dates (`date_start`/`date_end`), legal state (`VIGUEUR`, `MODIFIE`, `ABROGE`, `PERIME`), and `official_url`.
+- Always cite the exact `doc_id`, effective dates (`date_start`/`date_end`), legal state (`VIGUEUR`, `MODIFIE`, `ABROGE`, `ANNULE`, `PERIME`), and `official_url`. A `state` of `ANNULE` means a court has since annulled the version: flag it as annulled now, even when it applied on the question date.
 
 ## Ambiguous Lookups (`candidate_paths`)
 

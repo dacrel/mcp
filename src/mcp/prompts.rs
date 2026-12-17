@@ -196,9 +196,9 @@ Follow this step-by-step workflow:\n\
    - For EVERY legal authority cited, explicitly include:\n\
      * Exact canonical `doc_id` (e.g. `LEGI:LEGIARTI000032041571`, `CASS:JURITEXT...`)\n\
      * Effective version dates (`date_start` and `date_end`, if present)\n\
-     * Legal state (`VIGUEUR`, `MODIFIE`, `ABROGE`, `PERIME`, etc.), judicial `authority` badge (formation/publication tier), and any relevant `normative_fate` (QPC or verified `appellate_review` outcome, honoring the `no_recorded_review` open-world caveat)\n\
+     * Legal state (`VIGUEUR`, `MODIFIE`, `ABROGE`, `ANNULE`, `PERIME`, etc.), judicial `authority` badge (formation/publication tier), and any relevant `normative_fate` (QPC or verified `appellate_review` outcome, honoring the `no_recorded_review` open-world caveat)\n\
      * Publisher/dataset attribution when reported by the API.\n\
-   - Clearly flag any repealed (`ABROGE`), superseded (`MODIFIE`), unconstitutional (QPC), reversed (`appellate_review`), or temporally out-of-scope provisions."
+   - Clearly flag any repealed (`ABROGE`), annulled (`ANNULE`: applied until a court annulled it; say it is annulled now even when the question date precedes the annulment), superseded (`MODIFIE`), unconstitutional (QPC), reversed (`appellate_review`), or temporally out-of-scope provisions."
     );
 
     Ok(json!({
