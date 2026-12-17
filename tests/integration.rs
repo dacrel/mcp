@@ -6725,7 +6725,7 @@ async fn claude_connectors_tool_titles_annotations_and_protocol_negotiation() {
         assert_eq!(body["result"]["serverInfo"]["name"], "dacrel-mcp");
         assert_eq!(
             body["result"]["serverInfo"]["title"],
-            "Dacrel — Droit français & UE"
+            "Dacrel — Droit français & UE, à date et vérifiable"
         );
         assert_eq!(
             body["result"]["serverInfo"]["version"],
@@ -6836,7 +6836,7 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
             card["serverInfo"],
             json!({
                 "name": "com.dacrel/legal-search",
-                "title": "Dacrel — Droit français & UE",
+                "title": "Dacrel — Droit français & UE, à date et vérifiable",
                 "version": env!("CARGO_PKG_VERSION")
             })
         );

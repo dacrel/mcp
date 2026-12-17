@@ -30,7 +30,7 @@ pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_NAME: &str = env!("CARGO_PKG_NAME");
-pub const SERVER_TITLE: &str = "Dacrel — Droit français & UE";
+pub const SERVER_TITLE: &str = "Dacrel — Droit français & UE, à date et vérifiable";
 pub const SERVER_REGISTRY_NAME: &str = "com.dacrel/legal-search";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
