@@ -87,7 +87,7 @@ pub fn cached_tools_list_json() -> &'static [u8] {
 }
 
 pub fn list_tool_definitions() -> Vec<Value> {
-    vec![
+    let mut defs = vec![
         json!({
             "name": "search_law",
             "title": "Search French & EU Law",
@@ -636,7 +636,15 @@ pub fn list_tool_definitions() -> Vec<Value> {
                 "openWorldHint": false
             }
         }),
-    ]
+    ];
+    // Clients and directories that read the older `annotations.title`
+    // (MCP 2025-03-26), such as the Claude Connectors review, get the same
+    // title as the top-level `title`, which stays the single source.
+    for def in &mut defs {
+        let title = def["title"].clone();
+        def["annotations"]["title"] = title;
+    }
+    defs
 }
 
 #[derive(Debug, Deserialize)]

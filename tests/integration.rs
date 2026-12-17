@@ -6770,6 +6770,7 @@ async fn claude_connectors_tool_titles_annotations_and_protocol_negotiation() {
         let ann = tool["annotations"]
             .as_object()
             .unwrap_or_else(|| panic!("tool '{name}' must define annotations object"));
+        assert_eq!(ann["title"], json!(title), "annotations.title must mirror title: tool={name}");
         assert_eq!(ann["destructiveHint"], json!(false), "tool={name}");
         assert_eq!(ann["openWorldHint"], json!(false), "tool={name}");
         assert_eq!(ann["idempotentHint"], json!(true), "tool={name}");
