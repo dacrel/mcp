@@ -3319,47 +3319,21 @@ fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata
         if list.is_empty() {
             out.push_str("\nVersion timeline: no matching versions found.\n");
         } else {
-            const MAX_TIMELINE_ENTRIES: usize = 15;
             let _ = writeln!(out, "\nVersion timeline ({} version(s)):", list.len());
-            for (idx, item) in list.iter().take(MAX_TIMELINE_ENTRIES).enumerate() {
-                if let Some(vobj) = item.as_object() {
-                    let did = str_field(vobj, "doc_id").unwrap_or("(unknown)");
-                    let vst = str_field(vobj, "status").unwrap_or("unknown");
-                    let vf = str_field(vobj, "valid_from").unwrap_or("—");
-                    let vt = str_field(vobj, "valid_to").unwrap_or(
-                        if vobj
-                            .get("is_open_ended")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false)
-                        {
-                            "open-ended"
-                        } else {
-                            "—"
-                        },
-                    );
-                    let active_marker = if vobj
-                        .get("is_in_force_as_of")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false)
-                    {
-                        " [ACTIVE]"
-                    } else {
-                        ""
-                    };
-                    let _ = writeln!(
-                        out,
-                        "{}. {did} | {vf} -> {vt} | status: {vst}{active_marker}",
-                        idx + 1
-                    );
-                }
-            }
-            if list.len() > MAX_TIMELINE_ENTRIES {
-                let remaining = list.len() - MAX_TIMELINE_ENTRIES;
-                let _ = writeln!(
-                    out,
-                    "... and {remaining} more version(s) in structuredContent."
-                );
-            }
+            write_timeline_entries(&mut out, list);
+        }
+    }
+
+    // Point-in-time answers hide end dates and versions after as_of_date; the gateway
+    // adds the history known today so the reader learns of later repeals or rewrites.
+    if let Some(list) = value.get("full_timeline").and_then(Value::as_array) {
+        if !list.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nFull timeline known today ({} version(s); includes changes after as_of_date, statuses judged today):",
+                list.len()
+            );
+            write_timeline_entries(&mut out, list);
         }
     }
 
@@ -3369,6 +3343,49 @@ fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata
     }
 
     out
+}
+
+fn write_timeline_entries(out: &mut String, list: &[Value]) {
+    const MAX_TIMELINE_ENTRIES: usize = 15;
+    for (idx, item) in list.iter().take(MAX_TIMELINE_ENTRIES).enumerate() {
+        if let Some(vobj) = item.as_object() {
+            let did = str_field(vobj, "doc_id").unwrap_or("(unknown)");
+            let vst = str_field(vobj, "status").unwrap_or("unknown");
+            let vf = str_field(vobj, "valid_from").unwrap_or("—");
+            let vt = str_field(vobj, "valid_to").unwrap_or(
+                if vobj
+                    .get("is_open_ended")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    "open-ended"
+                } else {
+                    "—"
+                },
+            );
+            let active_marker = if vobj
+                .get("is_in_force_as_of")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                " [ACTIVE]"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "{}. {did} | {vf} -> {vt} | status: {vst}{active_marker}",
+                idx + 1
+            );
+        }
+    }
+    if list.len() > MAX_TIMELINE_ENTRIES {
+        let remaining = list.len() - MAX_TIMELINE_ENTRIES;
+        let _ = writeln!(
+            out,
+            "... and {remaining} more version(s) in structuredContent."
+        );
+    }
 }
 
 fn format_authority_summary(auth: &serde_json::Map<String, Value>) -> Option<String> {
@@ -4189,6 +4206,39 @@ mod tests {
             "formatter must not over-allocate huge capacity for tiny items, got {}",
             formatted.capacity()
         );
+    }
+
+    #[test]
+    fn format_in_force_renders_full_timeline_after_as_of_view() {
+        // As of 2003 the annulled version looks open-ended; the history known today shows it ended.
+        let payload = json!({
+            "status": "in_force",
+            "in_force": true,
+            "as_of_date": "2003-01-01",
+            "versions": [{
+                "doc_id": "LEGI:LEGIARTI000006208573",
+                "valid_from": "2002-02-26",
+                "is_open_ended": true,
+                "status": "in_force",
+                "is_in_force_as_of": true
+            }],
+            "full_timeline": [{
+                "doc_id": "LEGI:LEGIARTI000006208573",
+                "valid_from": "2002-02-26",
+                "valid_to": "2003-12-30",
+                "is_open_ended": false,
+                "status": "abrogated",
+                "is_in_force_as_of": false
+            }]
+        });
+        let text = format_in_force_response("LEGI:LEGIARTI000006208573", &payload, &ResponseMetadata::default());
+        assert!(text.contains("1. LEGI:LEGIARTI000006208573 | 2002-02-26 -> open-ended | status: in_force [ACTIVE]"));
+        assert!(text.contains("Full timeline known today (1 version(s); includes changes after as_of_date"));
+        assert!(text.contains("1. LEGI:LEGIARTI000006208573 | 2002-02-26 -> 2003-12-30 | status: abrogated\n"));
+
+        let undated = json!({"status": "in_force", "in_force": true, "versions": []});
+        let text = format_in_force_response("x", &undated, &ResponseMetadata::default());
+        assert!(!text.contains("Full timeline"));
     }
 
     #[test]

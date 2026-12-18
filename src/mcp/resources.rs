@@ -230,7 +230,7 @@ const GUIDE_MARKDOWN: &str = r#"# Dacrel French & EU Legal Retrieval Guide
    - Fetch up to 25 canonical records in one `get_documents_batch` call using `doc_id` (`SOURCE:ID`) or `source` + `id`.
 5. **Verify & redline (`verify_citations`, `check_in_force`, `diff_versions`)**:
    - Cite-check 1..=50 citations or draft text in one `verify_citations` call.
-   - Check single-statute validity (`in_force`, `abrogated`, `superseded`, `superseded_by`) and version history with `check_in_force`.
+   - Check single-statute validity (`in_force`, `abrogated`, `superseded`, `superseded_by`) and version history with `check_in_force`. With `as_of_date`, `versions` hides later end dates and versions; `full_timeline` gives the history known today, so mention any later repeal, annulment or rewrite.
    - Redline reforms with `diff_versions` (`citation` + `date_from`/`date_to` or `doc_id_a` + `doc_id_b`).
 
 ## Normative Fate & Open-World Appellate Review (`include_fate: true`)

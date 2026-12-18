@@ -14,7 +14,7 @@ Endpoint: `https://mcp.dacrel.com/mcp` (Hosted Streamable HTTP + OAuth 2.1, or l
 | Need | Call | Key Parameters |
 | --- | --- | --- |
 | Audit a draft brief or check 1–50 citations | `verify_citations` | `text` (up to 32 KiB) or `citations` (1..=50), optional `as_of_date`. |
-| Check whether one statute was in force on a date | `check_in_force` | `citation` or `doc_id`, optional `as_of_date`, optional `include_fate: true`. |
+| Check whether one statute was in force on a date | `check_in_force` | `citation` or `doc_id`, optional `as_of_date`, optional `include_fate: true`. With `as_of_date`, `versions` shows only what was known on that date; read `full_timeline` to see whether the text was later repealed, annulled or rewritten, and tell the user. |
 | Redline a statutory reform | `diff_versions` | (`citation` + `date_from` [+ `date_to`]) or (`doc_id_a` + `doc_id_b`). |
 | Search statutes, rulings, or doctrine | `search_law` | `mode` (`fast` \| `hybrid`), `date`, `decision_date_from`/`decision_date_to`, `authority_level` (`all` \| `published` \| `landmark`), `cites`, `sources`/`exclude`. Defaults to snippets + inline visas (`include_visas`) + `authority` badges. |
 | Read verbatim canonical full text | `get_documents_batch` / `get_document` | Prefer `get_documents_batch` (up to 25 items). Pass `include_fate: true` on `get_document` for `normative_fate`. Also available via `dacrel://doc/{source}/{id}`. |
