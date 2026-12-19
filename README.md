@@ -6,6 +6,10 @@ Connect Claude, Cursor, ChatGPT, Mistral Le Chat, Codex, Gemini CLI, or any MCP 
 
 Zero query logging. Zero AI model training. MIT licensed.
 
+[![dacrel/mcp MCP server](https://glama.ai/mcp/servers/dacrel/mcp/badges/score.svg)](https://glama.ai/mcp/servers/dacrel/mcp)
+
+Listed on [Glama](https://glama.ai/mcp/servers/dacrel/mcp), where you can browse the tools and check the quality score, and in the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=com.dacrel/legal-search) as `com.dacrel/legal-search`.
+
 ---
 
 ## Quickstart
