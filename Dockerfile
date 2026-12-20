@@ -1,5 +1,5 @@
-# Status: Pending Glama build test (local Docker engine absent on build host; native Rust release build & keyless stdio initialize/tools/list verified)
 # syntax=docker/dockerfile:1
+# Status: Pending Glama build test (local Docker engine absent on build host; native Rust release build & keyless stdio initialize/tools/list verified)
 
 FROM rust:1-trixie AS builder
 
