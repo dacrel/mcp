@@ -23,7 +23,7 @@
   "interface": {
     "displayName": "Dacrel — Légifrance, BOFiP & French/EU Law",
     "shortDescription": "Verify citations & search 35 French/EU legal sources at any date",
-    "longDescription": "Dacrel connects your AI assistant to 35 official French and European Union open-data legal corpora: Légifrance codes and statutes (LEGI), Journal officiel (JORF), collective and company agreements (KALI, ACCO), tax doctrine and treaties (BOFiP, CONVFISC), parliamentary written answers and debates (ANQ, SEQ, DEBATS), Cour de cassation and Judilibre, Conseil d'État, Conseil constitutionnel, CNIL, ADLC, and EUR-Lex. Search with lexical or hybrid semantic retrieval, verify 1-50 legal citations in a draft brief in one call, check whether a statute was in force on a specific date, and compute word-level statutory redlines with official producer links. Zero query logging and zero AI training.",
+    "longDescription": "Dacrel connects your AI assistant to 35 official French and European Union open-data legal corpora: Légifrance codes and statutes (LEGI), Journal officiel (JORF), collective and company agreements (KALI, ACCO), tax doctrine and treaties (BOFiP, CONVFISC), parliamentary written answers and debates (ANQ, SEQ, DEBATS), Cour de cassation and Judilibre, Conseil d'État, Conseil constitutionnel, CNIL, ADLC, and EUR-Lex. Search with fast exact-reference or hybrid plain-language search, verify 1-50 legal citations in a draft brief in one call, check whether a statute was in force on a specific date, and compute word-level statutory redlines with official producer links. Zero query logging and zero AI training.",
     "developerName": "Dacrel",
     "category": "Education & Research",
     "capabilities": [

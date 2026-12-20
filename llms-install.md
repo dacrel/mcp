@@ -12,6 +12,9 @@ This guide is written for an AI agent verifying and connecting **Dacrel** on beh
 | Search 35 official French & EU corpora (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `ANQ`, `SEQ`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`) | **Yes (#1)** | `search_law` (`fast` / `hybrid`) + `get_documents_batch` + `get_citations`. |
 | `CCDOC`, `HUDOC`, `BODACC`, non-FR/EU national law, private editorial doctrine | **No (Excluded)** | Explicitly out of scope; route to dedicated sources. |
 
+- **Search modes (`search_law`):**
+  - **`fast` (2 credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
+  - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Privacy:** Zero query logging, zero AI training.
 - **Pricing:** **500 non-expiring free credits** on signup (no card required); `2 cr/fast`, `6 cr/hybrid`, `1 cr/doc`, `1 cr/citation`; packs from €15, subs from €50/mo. Static resources (`dacrel://guide`, `dacrel://trust`) and `list_sources` / `get_account_balance` cost **0 credits**.
 

@@ -15,7 +15,8 @@ Use this workflow for end-to-end French and European Union legal research ground
    - Ask or infer the exact date of the facts, contract, or administrative decision whenever historical law may govern.
    - Pass `date: "YYYY-MM-DD"` to `search_law` and `as_of_date: "YYYY-MM-DD"` to `check_in_force` / `verify_citations`. Never assume today's code wording applied retroactively.
 2. **Search snippets-first (`search_law`):**
-   - Use `mode: "hybrid"` for natural-language fact patterns where the exact article or docket number is unknown; use `mode: "fast"` for exact article numbers, case references, or phrases.
+   - **`fast` (2 credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
+   - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
    - Narrow noisy queries with `sources` (e.g. `["LEGI", "CASS", "JUDILIBRE"]`, `["DCE", "JADE", "CEAVIS"]`, `["EURLEX", "EUCONS"]`), `decision_date_from`/`decision_date_to`, `authority_level` (`published` / `landmark`), and `cites`.
 3. **Traverse the citation graph (`get_citations`):**
    - From a key statute or EU directive, call `get_citations` with `direction: "cited_by"`, `sort_by: "authority"` or `"recent"`, `per_source_limit`, and `include_fate: true` to surface leading Cour de cassation, Conseil d'État, or QPC decisions applying it.

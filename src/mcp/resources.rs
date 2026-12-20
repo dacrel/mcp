@@ -304,8 +304,11 @@ const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel:/
 - **Open-world appellate review rule:** `no_recorded_review` means no verified appellate review was found in the indexed corpus — it never implies a ruling was upheld or is final.
 - **Verifiable official anchors:** Every retrieved document carries its canonical `doc_id`, effective dates, legal state, and official producer URL (`legifrance.gouv.fr`, `bofip.impots.gouv.fr`, `eur-lex.europa.eu`).
 
-## 3. Transparent Pricing & Free Tier
+## 3. Search Modes, Transparent Pricing & Free Tier
 
+- **Two search modes (`search_law`):**
+  - **`fast` (`2` credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
+  - **`hybrid` (`6` credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Free starter grant:** **500 non-expiring free credits** upon signup at `https://dacrel.com/compte` (no credit card required).
 - **Zero-credit discovery tools:** `list_sources`, `get_account_balance`, `send_feedback`, and static MCP resources (`dacrel://guide`, `dacrel://trust`) cost **0 credits**.
 - **Per-call metering:** `2` credits (`fast` search), `6` credits (`hybrid` search), `1` credit (`get_document` / per batch item), `1` credit (`check_in_force` / per verified citation).

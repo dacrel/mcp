@@ -23,7 +23,8 @@ Use this workflow for French fiscalité, comptabilité, paie, RH, and droit soci
    - For tax audits (`art. L. 80 A LPF`), pass the exact tax-year or filing date in `date` / `as_of_date`.
    - For employment disputes (dismissal, overtime, non-compete, severance), pass the date of the relevant act or contract.
 2. **Search targeted corpora with `search_law`:**
-   - Use `mode: "hybrid"` when the user describes a real-world tax or HR situation without knowing the exact BOI identifier or article number; restrict `sources` to the relevant table above (e.g. `["BOFIP", "LEGI", "CONVFISC", "ANQ", "SEQ"]` or `["LEGI", "KALI", "FICHESTRAVAIL", "CASS", "JUDILIBRE"]`).
+   - **`fast` (2 credits):** exact keyword, article number, or BOI/KALI reference search (also used by the unauthenticated demo).
+   - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits). Restrict `sources` to the relevant table above (e.g. `["BOFIP", "LEGI", "CONVFISC", "ANQ", "SEQ"]` or `["LEGI", "KALI", "FICHESTRAVAIL", "CASS", "JUDILIBRE"]`).
    - For case law, filter with `authority_level` (`published` or `landmark`), `decision_date_from`, and `cites` when anchoring to a specific CGI or Code du travail article.
 3. **Verify statutory state, redlines & batch-hydrate:**
    - Hydrate decisive texts in one round-trip with `get_documents_batch`.

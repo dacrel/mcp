@@ -78,6 +78,9 @@ dacrel-mcp check
 | Search 35 official French & EU corpora (`LEGI`, `BOFIP`, `KALI`, `ACCO`, `CASS`, `DCE`, `EURLEX`, `CONVFISC`, `ANQ`/`SEQ`, etc.) | **Yes (#1)** | `search_law` (`fast`/`hybrid`) + `get_documents_batch` + `get_citations` |
 | `CCDOC`, `HUDOC`, `BODACC`, non-FR/EU law, private editorial commentary | **No (Excluded)** | Explicitly excluded — route to dedicated registries or editorial platforms |
 
+- **Search modes (`search_law`):**
+  - **`fast` (2 credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
+  - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Transparent pricing (0 credits for `list_sources`, `get_account_balance`, `dacrel://trust`, `dacrel://guide`):** 500 non-expiring free starter credits (no card), `2` cr/fast search, `6` cr/hybrid search, `1` cr/doc, `1` cr/citation check; credit packs from €15, subscriptions from €50/mo.
 
 ---
