@@ -8665,6 +8665,7 @@ async fn mcp_protocol_version_header_validated_on_post_initialize_http_requests(
     // 1. Valid MCP protocol versions + omitted header succeed on post-initialize requests
     for version_opt in [
         None,
+        Some("2026-07-28"),
         Some("2025-11-25"),
         Some("2025-06-18"),
         Some("2025-03-26"),
@@ -8693,7 +8694,7 @@ async fn mcp_protocol_version_header_validated_on_post_initialize_http_requests(
         );
     }
 
-    // 2. initialize with unrecognized header still negotiates cleanly (200 OK)
+    // 2. initialize and server/discover with unrecognized header still negotiate/discover cleanly (200 OK)
     let init_resp = app
         .clone()
         .oneshot(
@@ -8711,6 +8712,38 @@ async fn mcp_protocol_version_header_validated_on_post_initialize_http_requests(
         .await
         .unwrap();
     assert_eq!(init_resp.status(), StatusCode::OK);
+
+    for discover_ver in ["2026-07-28", "2099-01-01"] {
+        let discover_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("authorization", "Bearer tok_proto")
+                    .header("content-type", "application/json")
+                    .header("mcp-protocol-version", discover_ver)
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":"d1","method":"server/discover"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            discover_resp.status(),
+            StatusCode::OK,
+            "server/discover with MCP-Protocol-Version={discover_ver} must return 200 OK"
+        );
+        let bytes = axum::body::to_bytes(discover_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["result"]["resultType"], "complete");
+        let versions = body["result"]["supportedVersions"].as_array().unwrap();
+        assert!(versions.iter().any(|v| v == "2026-07-28"));
+        assert!(versions.iter().any(|v| v == "2025-11-25"));
+    }
 
     // 3. Post-initialize POST /mcp with unsupported or empty version fails closed with HTTP 400
     //    WITHOUT forwarding any call to upstream gateway.

@@ -1180,13 +1180,15 @@ async fn mcp_post_handler(
             }
         };
 
-        // 7. Validate optional MCP-Protocol-Version header on post-initialize HTTP requests.
-        //    Initialize negotiates the protocol version via JSON-RPC params.protocolVersion, so an
-        //    unrecognized header on initialize itself is still allowed for negotiation; any subsequent
-        //    request carrying an unsupported MCP-Protocol-Version header is rejected with HTTP 400.
-        if !is_initialize_payload(&payload)
+        // 7. Validate optional MCP-Protocol-Version header on post-negotiation HTTP requests.
+        //    `initialize` and `server/discover` negotiate/discover protocol versions, so an
+        //    unrecognized header on those methods is still allowed; any subsequent request
+        //    carrying an unsupported MCP-Protocol-Version header is rejected with HTTP 400.
+        if !is_protocol_negotiation_payload(&payload)
             && let Err(msg) = validate_mcp_protocol_version(&headers)
         {
+            let protocol_version = describe_mcp_protocol_version_header(&headers);
+            let rpc_method = extract_rpc_method_for_log(&payload);
             let current = tracing::Span::current();
             current.record("http.response.status_code", 400u16);
             current.record("mcp.outcome", "unsupported_protocol_version");
@@ -1195,6 +1197,8 @@ async fn mcp_post_handler(
                 trace_id = trace_id.as_deref(),
                 method = "POST",
                 route = "/mcp",
+                rpc_method = %rpc_method,
+                protocol_version = %protocol_version,
                 status = 400u16,
                 latency_ms = t0.elapsed().as_millis() as u64,
                 outcome = "unsupported_protocol_version",
@@ -1344,6 +1348,16 @@ async fn mcp_get_handler(State(state): State<Arc<AppState>>, headers: HeaderMap)
         Err(resp) => return resp,
     };
     if let Err(msg) = validate_mcp_protocol_version(&headers) {
+        let protocol_version = describe_mcp_protocol_version_header(&headers);
+        warn!(
+            request_id = %request_id,
+            method = "GET",
+            route = "/mcp",
+            protocol_version = %protocol_version,
+            status = 400u16,
+            outcome = "unsupported_protocol_version",
+            "rejected /mcp GET request with unsupported MCP-Protocol-Version header"
+        );
         return mcp_error_response(
             StatusCode::BAD_REQUEST,
             "unsupported_protocol_version",
@@ -1378,6 +1392,16 @@ async fn mcp_delete_handler(State(state): State<Arc<AppState>>, headers: HeaderM
         Err(resp) => return resp,
     };
     if let Err(msg) = validate_mcp_protocol_version(&headers) {
+        let protocol_version = describe_mcp_protocol_version_header(&headers);
+        warn!(
+            request_id = %request_id,
+            method = "DELETE",
+            route = "/mcp",
+            protocol_version = %protocol_version,
+            status = 400u16,
+            outcome = "unsupported_protocol_version",
+            "rejected /mcp DELETE request with unsupported MCP-Protocol-Version header"
+        );
         return mcp_error_response(
             StatusCode::BAD_REQUEST,
             "unsupported_protocol_version",
@@ -1912,17 +1936,54 @@ fn is_loopback_host(host: &str) -> bool {
     parse_host_port(host).is_some_and(|(parsed, _)| parsed.is_loopback())
 }
 
-fn is_initialize_payload(payload: &Value) -> bool {
+fn is_protocol_negotiation_payload(payload: &Value) -> bool {
+    let is_negotiation_obj = |obj: &serde_json::Map<String, Value>| {
+        matches!(
+            obj.get("method").and_then(Value::as_str),
+            Some("initialize" | "server/discover")
+        )
+    };
     match payload {
-        Value::Object(obj) => obj.get("method").and_then(Value::as_str) == Some("initialize"),
+        Value::Object(obj) => is_negotiation_obj(obj),
         Value::Array(items) if items.len() == 1 => {
-            items[0]
-                .as_object()
-                .and_then(|obj| obj.get("method"))
-                .and_then(Value::as_str)
-                == Some("initialize")
+            items[0].as_object().is_some_and(is_negotiation_obj)
         }
         _ => false,
+    }
+}
+
+fn sanitize_for_log(raw: &str, max_len: usize) -> String {
+    raw.trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .take(max_len)
+        .collect()
+}
+
+fn describe_mcp_protocol_version_header(headers: &HeaderMap) -> String {
+    let mut values = headers.get_all(MCP_PROTOCOL_VERSION_HEADER).iter();
+    let Some(first) = values.next() else {
+        return "<missing>".to_string();
+    };
+    if values.next().is_some() {
+        return "<duplicate>".to_string();
+    }
+    let Ok(raw) = first.to_str() else {
+        return "<non-utf8>".to_string();
+    };
+    sanitize_for_log(raw, 64)
+}
+
+fn extract_rpc_method_for_log(payload: &Value) -> String {
+    match payload {
+        Value::Object(obj) => obj
+            .get("method")
+            .and_then(Value::as_str)
+            .map(|m| sanitize_for_log(m, 64))
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "<unknown>".to_string()),
+        Value::Array(_) => "<batch>".to_string(),
+        _ => "<unknown>".to_string(),
     }
 }
 
@@ -2277,6 +2338,38 @@ mod tests {
             HeaderValue::from_static("2099-01-01"),
         );
         assert!(validate_mcp_protocol_version(&dup).is_err());
+
+        assert!(is_protocol_negotiation_payload(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize"
+        })));
+        assert!(is_protocol_negotiation_payload(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "server/discover"
+        })));
+        assert!(is_protocol_negotiation_payload(&serde_json::json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "server/discover" }
+        ])));
+        assert!(!is_protocol_negotiation_payload(&serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call"
+        })));
+        assert_eq!(describe_mcp_protocol_version_header(&empty), "<missing>");
+        assert_eq!(describe_mcp_protocol_version_header(&dup), "<duplicate>");
+        let mut future_hdr = HeaderMap::new();
+        future_hdr.insert(
+            HeaderName::from_static(MCP_PROTOCOL_VERSION_HEADER),
+            HeaderValue::from_static("2099-01-01"),
+        );
+        assert_eq!(
+            describe_mcp_protocol_version_header(&future_hdr),
+            "2099-01-01"
+        );
+        assert_eq!(
+            extract_rpc_method_for_log(&serde_json::json!({"method": "tools/call"})),
+            "tools/call"
+        );
+        assert_eq!(
+            extract_rpc_method_for_log(&serde_json::json!([{"method": "ping"}])),
+            "<batch>"
+        );
     }
 
     #[test]

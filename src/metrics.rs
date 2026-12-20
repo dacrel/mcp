@@ -30,10 +30,11 @@ pub enum JsonRpcMethod {
     Batch = 10,
     Invalid = 11,
     Unknown = 12,
+    ServerDiscover = 13,
 }
 
 impl JsonRpcMethod {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Initialize,
         Self::Ping,
         Self::ToolsList,
@@ -47,11 +48,13 @@ impl JsonRpcMethod {
         Self::Batch,
         Self::Invalid,
         Self::Unknown,
+        Self::ServerDiscover,
     ];
 
     pub fn from_method_name(name: &str) -> Self {
         match name {
             "initialize" => Self::Initialize,
+            "server/discover" => Self::ServerDiscover,
             "ping" => Self::Ping,
             "tools/list" => Self::ToolsList,
             "tools/call" => Self::ToolsCall,
@@ -79,6 +82,7 @@ impl JsonRpcMethod {
             Self::Batch => "batch",
             Self::Invalid => "invalid",
             Self::Unknown => "unknown",
+            Self::ServerDiscover => "server/discover",
         }
     }
 }

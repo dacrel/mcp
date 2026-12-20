@@ -27,8 +27,13 @@ use crate::mcp::tools::{ToolDispatchError, cached_tools_list_json, execute_tool}
 use crate::metrics::{JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, Metrics, ToolMetric};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2026-07-28",
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
 pub const SERVER_NAME: &str = env!("CARGO_PKG_NAME");
 pub const SERVER_TITLE: &str = "Dacrel — Droit français & UE, à date et vérifiable";
 pub const SERVER_REGISTRY_NAME: &str = "com.dacrel/legal-search";
@@ -785,6 +790,9 @@ impl McpServer {
                 out.initialized = true;
                 out
             }
+            "server/discover" => {
+                self.ok_static_output(method_metric, id, cached_discover_json())
+            }
             "ping" => self.ok_static_output(method_metric, id, STATIC_EMPTY_OBJECT_JSON),
             "tools/list" => self.ok_static_output(method_metric, id, cached_tools_list_json()),
             "tools/call" => {
@@ -1084,11 +1092,13 @@ fn build_initialize_result(negotiated: &'static str) -> Value {
 }
 
 fn cached_initialize_result(negotiated: &'static str) -> &'static Value {
+    static INIT_2026_07_28: OnceLock<Value> = OnceLock::new();
     static INIT_2025_11_25: OnceLock<Value> = OnceLock::new();
     static INIT_2025_06_18: OnceLock<Value> = OnceLock::new();
     static INIT_2025_03_26: OnceLock<Value> = OnceLock::new();
     static INIT_2024_11_05: OnceLock<Value> = OnceLock::new();
     match negotiated {
+        "2026-07-28" => INIT_2026_07_28.get_or_init(|| build_initialize_result("2026-07-28")),
         "2025-11-25" => INIT_2025_11_25.get_or_init(|| build_initialize_result("2025-11-25")),
         "2025-06-18" => INIT_2025_06_18.get_or_init(|| build_initialize_result("2025-06-18")),
         "2025-03-26" => INIT_2025_03_26.get_or_init(|| build_initialize_result("2025-03-26")),
@@ -1098,6 +1108,7 @@ fn cached_initialize_result(negotiated: &'static str) -> &'static Value {
 }
 
 fn cached_initialize_json(negotiated: &'static str) -> &'static [u8] {
+    static INIT_2026_07_28: OnceLock<Box<[u8]>> = OnceLock::new();
     static INIT_2025_11_25: OnceLock<Box<[u8]>> = OnceLock::new();
     static INIT_2025_06_18: OnceLock<Box<[u8]>> = OnceLock::new();
     static INIT_2025_03_26: OnceLock<Box<[u8]>> = OnceLock::new();
@@ -1108,12 +1119,54 @@ fn cached_initialize_json(negotiated: &'static str) -> &'static [u8] {
             .into_boxed_slice()
     };
     match negotiated {
+        "2026-07-28" => INIT_2026_07_28.get_or_init(|| serialize("2026-07-28")),
         "2025-11-25" => INIT_2025_11_25.get_or_init(|| serialize("2025-11-25")),
         "2025-06-18" => INIT_2025_06_18.get_or_init(|| serialize("2025-06-18")),
         "2025-03-26" => INIT_2025_03_26.get_or_init(|| serialize("2025-03-26")),
         "2024-11-05" => INIT_2024_11_05.get_or_init(|| serialize("2024-11-05")),
         _ => INIT_2025_11_25.get_or_init(|| serialize(PROTOCOL_VERSION)),
     }
+}
+
+fn build_discover_result() -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
+        "capabilities": {
+            "tools": {
+                "listChanged": false
+            },
+            "prompts": {
+                "listChanged": false
+            },
+            "resources": {
+                "subscribe": false,
+                "listChanged": false
+            }
+        },
+        "instructions": MCP_INSTRUCTIONS,
+        "_meta": {
+            "io.modelcontextprotocol/serverInfo": {
+                "name": SERVER_NAME,
+                "title": SERVER_TITLE,
+                "version": SERVER_VERSION
+            }
+        }
+    })
+}
+
+fn cached_discover_result() -> &'static Value {
+    static DISCOVER: OnceLock<Value> = OnceLock::new();
+    DISCOVER.get_or_init(build_discover_result)
+}
+
+fn cached_discover_json() -> &'static [u8] {
+    static DISCOVER_JSON: OnceLock<Box<[u8]>> = OnceLock::new();
+    DISCOVER_JSON.get_or_init(|| {
+        serde_json::to_vec(cached_discover_result())
+            .expect("server/discover result must serialize to JSON")
+            .into_boxed_slice()
+    })
 }
 
 /// Construct a JSON-RPC 2.0 success envelope moving `id` and `result` by value (zero deep clone).
@@ -1215,6 +1268,7 @@ mod tests {
                 SERVER_TITLE
             );
         }
+        assert_eq!(negotiate_protocol_version(Some("2026-07-28")), "2026-07-28");
         assert_eq!(negotiate_protocol_version(Some("2025-11-25")), "2025-11-25");
         assert_eq!(negotiate_protocol_version(Some("2025-06-18")), "2025-06-18");
         assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
@@ -1224,6 +1278,20 @@ mod tests {
             PROTOCOL_VERSION
         );
         assert_eq!(negotiate_protocol_version(None), PROTOCOL_VERSION);
+        assert!(std::ptr::eq(
+            cached_discover_result(),
+            cached_discover_result()
+        ));
+        let discover = cached_discover_result();
+        assert_eq!(discover["resultType"], "complete");
+        assert_eq!(
+            discover["supportedVersions"],
+            json!(SUPPORTED_PROTOCOL_VERSIONS)
+        );
+        assert_eq!(
+            discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            SERVER_NAME
+        );
         assert!(std::ptr::eq(
             cached_tools_list_result(),
             cached_tools_list_result()
