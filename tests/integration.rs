@@ -7081,7 +7081,7 @@ fn server_json_and_skill_md_conform_to_registry_and_public_safety() {
     );
     assert_eq!(server_json["name"], "com.dacrel/legal-search");
     assert_eq!(server_json["version"], env!("CARGO_PKG_VERSION"));
-    assert_eq!(server_json["websiteUrl"], "https://dacrel.com/fiabilite");
+    assert_eq!(server_json["websiteUrl"], "https://dacrel.com/en/docs");
     assert_eq!(
         server_json["repository"],
         json!({

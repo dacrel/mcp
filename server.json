@@ -4,7 +4,7 @@
   "title": "Dacrel — Légifrance, BOFiP & Droit français/UE (French Law)",
   "description": "French & EU law (Légifrance/legifrance, BOFiP, 35 sources): verify citations, in-force dates, diffs.",
   "version": "0.1.2",
-  "websiteUrl": "https://dacrel.com/fiabilite",
+  "websiteUrl": "https://dacrel.com/en/docs",
   "repository": {
     "url": "https://github.com/dacrel/mcp",
     "source": "github"
