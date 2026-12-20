@@ -173,6 +173,12 @@ Add a custom remote MCP connector pointing to `https://mcp.dacrel.com/mcp` and a
 - **Resources:** `dacrel://sources` (live JSON catalog), `dacrel://guide` (agent retrieval guide), `dacrel://trust` (zero-auth agent trust & scope contract), `dacrel://doc/{source}/{id}` (direct document template)
 - **Agent Skill:** Copy [`SKILL.md`](SKILL.md) to `~/.claude/skills/dacrel-french-eu-law/SKILL.md` (or your agent's skills directory) for strict dated-citation and verification discipline.
 
+## Workflow Examples
+
+- **Cursor MCP + Rule:** [`examples/cursor/.cursor/mcp.json`](examples/cursor/.cursor/mcp.json) and semantic-routed rule [`dacrel-french-eu-law.mdc`](examples/cursor/.cursor/rules/dacrel-french-eu-law.mdc) (`alwaysApply: false`).
+- **n8n Citation Verifier:** [`examples/n8n/n8n-dacrel-citation-verifier.json`](examples/n8n/n8n-dacrel-citation-verifier.json) ([setup guide](examples/n8n/README.md)) — zero-auth `/v1/demo/verify` default, env-var `/v1/verify` production mode, and explicit `429` / `401` / `403` routing.
+- **Python Agent SDK Cookbook (`uv run`):** [`examples/cookbook/dacrel_agents_cookbook.py`](examples/cookbook/dacrel_agents_cookbook.py) — zero-auth `--mode demo`, `mcp>=2.0` Streamable HTTP `--mode mcp`, and Anthropic tool-use loop `--mode anthropic` (`DACREL_API_KEY` / `ANTHROPIC_API_KEY` via env vars only).
+
 ---
 
 ## Self-Hosting (`http` mode)

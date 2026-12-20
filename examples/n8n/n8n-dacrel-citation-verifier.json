@@ -1,0 +1,477 @@
+{
+  "name": "Dacrel — French Legal Citation Verifier (Demo & Production)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Dacrel French & EU Legal Citation Verifier\n\n- **Default mode (`demo`)**: Calls `POST https://dacrel.com/v1/demo/verify` (no auth, 0 credits, max 5 citations or 4 KiB text, rate-limited per IP).\n- **Production mode (`authenticated`)**: Set `api_mode` to `\"authenticated\"` and set `DACREL_API_KEY` in n8n environment variables (or swap the header parameter for an n8n **Header Auth** credential). Calls `POST https://dacrel.com/v1/verify` (1–50 citations or 32 KiB text, optional `include_fate: true`).\n- **BOFiP / KALI freshness**: Pass `as_of_date` (`YYYY-MM-DD`) and statutory/BOFiP/KALI citations in `citations`.\n- **Zero-PII rule**: Never send client names, SIRENs, or confidential facts to the unauthenticated demo endpoint.\n- **Error & rate-limit handling**: `429` extracts `Retry-After` / `X-RateLimit-Reset` and halts with a bounded wait + structured retry payload (no infinite retry loop). `401`/`403` and `4xx`/`5xx` route to explicit diagnostic outputs.\n- **Secrets**: Never hardcode API keys in this workflow JSON.",
+        "height": 290,
+        "width": 520,
+        "color": 4
+      },
+      "id": "a7f1b201-0001-4000-8000-000000000001",
+      "name": "Setup & Safety Notes",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        80
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "a7f1b201-0002-4000-8000-000000000002",
+      "name": "Manual Trigger",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        180,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "cfg-api-mode",
+              "name": "api_mode",
+              "value": "demo",
+              "type": "string"
+            },
+            {
+              "id": "cfg-as-of-date",
+              "name": "as_of_date",
+              "value": "2025-01-15",
+              "type": "string"
+            },
+            {
+              "id": "cfg-citations",
+              "name": "citations",
+              "value": "={{ [\"art. 1240 C. civ.\", \"art. 1382 C. civ.\", \"article L. 1235-3 du code civil\"] }}",
+              "type": "array"
+            },
+            {
+              "id": "cfg-include-fate",
+              "name": "include_fate",
+              "value": false,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a7f1b201-0003-4000-8000-000000000003",
+      "name": "Config (Input & Mode)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        400,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "cond-auth-mode",
+              "leftValue": "={{ $json.api_mode }}",
+              "rightValue": "authenticated",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "a7f1b201-0004-4000-8000-000000000004",
+      "name": "Use Authenticated API?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        620,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://dacrel.com/v1/verify",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.DACREL_API_KEY }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ citations: $json.citations, date: $json.as_of_date, include_fate: Boolean($json.include_fate) }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 20000
+        }
+      },
+      "id": "a7f1b201-0005-4000-8000-000000000005",
+      "name": "HTTP Request — Production Verify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://dacrel.com/v1/demo/verify",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ citations: $json.citations.slice(0, 5), date: $json.as_of_date }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          },
+          "timeout": 15000
+        }
+      },
+      "id": "a7f1b201-0006-4000-8000-000000000006",
+      "name": "HTTP Request — Demo Verify",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "outputKey": "ok_200",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "cond-200",
+                    "leftValue": "={{ Number($json.statusCode) }}",
+                    "rightValue": 200,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "outputKey": "rate_limited_429",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "id": "cond-429",
+                    "leftValue": "={{ Number($json.statusCode) }}",
+                    "rightValue": 429,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "outputKey": "auth_or_policy_401_403",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "or",
+                "conditions": [
+                  {
+                    "id": "cond-401",
+                    "leftValue": "={{ Number($json.statusCode) }}",
+                    "rightValue": 401,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  },
+                  {
+                    "id": "cond-403",
+                    "leftValue": "={{ Number($json.statusCode) }}",
+                    "rightValue": 403,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra"
+        }
+      },
+      "id": "a7f1b201-0007-4000-8000-000000000007",
+      "name": "Route by HTTP Status",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1140,
+        460
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst body = resp.body || {};\nconst headers = resp.headers || {};\nconst results = Array.isArray(body.results) ? body.results : [];\nconst summary = body.summary || {};\n\nconst findings = results.map((r) => ({\n  citation: r.citation,\n  status: r.status,\n  in_force: r.in_force ?? null,\n  doc_id: r.doc_id ?? null,\n  resolved_source: r.resolved_source ?? null,\n  suggested_citation: r.suggested_citation ?? null,\n  abrogated_on: r.abrogated_on ?? null,\n  superseded_by: r.superseded_by ?? null,\n  caution_note: r.caution_note ?? null,\n  official_url: r.official_url ?? null,\n  state: r.active_version?.state ?? null,\n  valid_from: r.active_version?.valid_from ?? null,\n  valid_to: r.active_version?.valid_to ?? null,\n  normative_fate: r.normative_fate ?? null,\n}));\n\nconst flagged = findings.filter(\n  (f) => f.status !== 'valid_in_force' || Boolean(f.caution_note)\n);\n\nreturn [\n  {\n    json: {\n      outcome: summary.clean ? 'clean' : 'review_required',\n      demo: Boolean(body.demo),\n      request_id: body.request_id || headers['x-request-id'] || null,\n      as_of_date: body.as_of_date ?? null,\n      elapsed_ms: body.elapsed_ms ?? null,\n      truncated: Boolean(body.truncated),\n      omitted_count: body.omitted_count ?? 0,\n      ratelimit: {\n        limit: headers['x-ratelimit-limit'] ?? null,\n        remaining: headers['x-ratelimit-remaining'] ?? null,\n        reset: headers['x-ratelimit-reset'] ?? null,\n      },\n      summary,\n      flagged_count: flagged.length,\n      flagged,\n      findings,\n    },\n  },\n];"
+      },
+      "id": "a7f1b201-0008-4000-8000-000000000008",
+      "name": "Format Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst headers = resp.headers || {};\nconst body = resp.body || {};\nconst retryAfterRaw = headers['retry-after'];\nconst resetRaw = headers['x-ratelimit-reset'];\nconst nowSec = Math.floor(Date.now() / 1000);\n\nlet delaySec = 60;\nif (retryAfterRaw !== undefined && !Number.isNaN(Number(retryAfterRaw))) {\n  delaySec = Math.max(1, Math.min(300, Math.ceil(Number(retryAfterRaw))));\n} else if (resetRaw !== undefined && !Number.isNaN(Number(resetRaw))) {\n  delaySec = Math.max(1, Math.min(300, Math.ceil(Number(resetRaw) - nowSec)));\n}\n\nreturn [\n  {\n    json: {\n      outcome: 'rate_limited',\n      status_code: 429,\n      retry_after_seconds: delaySec,\n      ratelimit_limit: headers['x-ratelimit-limit'] ?? null,\n      ratelimit_remaining: headers['x-ratelimit-remaining'] ?? null,\n      ratelimit_reset: resetRaw ?? null,\n      request_id: body?.error?.request_id || headers['x-request-id'] || null,\n      message: body?.error?.message || 'Dacrel rate limit exceeded; retry after backoff.',\n    },\n  },\n];"
+      },
+      "id": "a7f1b201-0009-4000-8000-000000000009",
+      "name": "Compute Retry Delay",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "amount": "={{ $json.retry_after_seconds }}",
+        "unit": "seconds"
+      },
+      "id": "a7f1b201-0010-4000-8000-000000000010",
+      "name": "Wait (Bounded Backoff)",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1660,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst headers = resp.headers || {};\nconst body = resp.body || {};\nconst code = Number(resp.statusCode);\nreturn [\n  {\n    json: {\n      outcome: code === 401 ? 'auth_required' : 'policy_forbidden',\n      status_code: code,\n      error_code: body?.error?.code || null,\n      request_id: body?.error?.request_id || headers['x-request-id'] || null,\n      message:\n        body?.error?.message ||\n        (code === 401\n          ? 'Set DACREL_API_KEY in n8n env vars or attach a Header Auth credential.'\n          : 'Source or action forbidden by policy (e.g. CCDOC/HUDOC excluded fail-closed).'),\n      action: code === 401 ? 'https://dacrel.com/compte' : 'https://dacrel.com/sources',\n    },\n  },\n];"
+      },
+      "id": "a7f1b201-0011-4000-8000-000000000011",
+      "name": "Auth or Policy Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        580
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const resp = $input.first().json;\nconst headers = resp.headers || {};\nconst body = resp.body || {};\nreturn [\n  {\n    json: {\n      outcome: 'upstream_or_validation_error',\n      status_code: Number(resp.statusCode) || null,\n      error_code: body?.error?.code || null,\n      request_id: body?.error?.request_id || headers['x-request-id'] || null,\n      message: body?.error?.message || 'Unexpected response from Dacrel API.',\n    },\n  },\n];"
+      },
+      "id": "a7f1b201-0012-4000-8000-000000000012",
+      "name": "Upstream or Validation Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1420,
+        740
+      ]
+    }
+  ],
+  "connections": {
+    "Manual Trigger": {
+      "main": [
+        [
+          {
+            "node": "Config (Input & Mode)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Config (Input & Mode)": {
+      "main": [
+        [
+          {
+            "node": "Use Authenticated API?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Use Authenticated API?": {
+      "main": [
+        [
+          {
+            "node": "HTTP Request — Production Verify",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "HTTP Request — Demo Verify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request — Production Verify": {
+      "main": [
+        [
+          {
+            "node": "Route by HTTP Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP Request — Demo Verify": {
+      "main": [
+        [
+          {
+            "node": "Route by HTTP Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by HTTP Status": {
+      "main": [
+        [
+          {
+            "node": "Format Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Compute Retry Delay",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Auth or Policy Error",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Upstream or Validation Error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compute Retry Delay": {
+      "main": [
+        [
+          {
+            "node": "Wait (Bounded Backoff)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [
+    {
+      "name": "legaltech"
+    },
+    {
+      "name": "french-law"
+    },
+    {
+      "name": "dacrel"
+    }
+  ]
+}

@@ -1,0 +1,18 @@
+---
+description: "French and EU legal research, citation verification, BOFiP tax doctrine, KALI collective bargaining agreements, and statutory version diffs via the Dacrel MCP server (35 official open-data corpora). Use whenever auditing French legal citations, checking in-force status on a date, or drafting French/EU legal analyses."
+alwaysApply: false
+---
+
+# Dacrel — French & EU Legal Verification Rules
+
+Use the `dacrel` MCP server (`https://mcp.dacrel.com/mcp`, 10 tools over OAuth 2.1) for French and European Union legal sources (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `ANQ`, `SEQ`, and more — 35 official open-data corpora total).
+
+## Mandatory Workflow Rules
+
+1. **Anchor the date (`YYYY-MM-DD`):** Always pass `date` (`search_law`) or `as_of_date` (`check_in_force`, `verify_citations`) matching the date of the facts, contract, dismissal, or tax year (e.g., `art. 1382 C. civ.` before `2016-10-01` vs `art. 1240 C. civ.` on/after `2016-10-01`).
+2. **Verify citations before finalizing:** Run `verify_citations` (1–50 citations or up to 32 KiB anonymized text) to catch `abrogated`, `superseded`, `not_yet_in_force`, `wrong_code`, and `not_found` entries. Always inspect the active text's subject matter when a number was reassigned (e.g., `article 1382 du Code civil` remains `VIGUEUR` after 2016-10-01 but now covers *présomptions*, not fault-based liability).
+3. **Check `full_timeline` and redlines:** On `check_in_force`, read both `versions` (as seen on `as_of_date`) and `full_timeline` (later repeals, rewrites, or QPC `ANNULE`). Use `diff_versions` instead of paraphrasing statutory changes from memory.
+4. **Search snippets-first, batch-hydrate before quoting:** Start with `search_law` (`mode: "fast"` for exact article/reference lookups, `mode: "hybrid"` for plain-language fact queries; filter with `sources`, `decision_date_from`/`decision_date_to`, `authority_level`, `cites`), traverse citations with `get_citations`, and hydrate up to 25 texts together via `get_documents_batch` before quoting verbatim.
+5. **Apply open-world discipline to `normative_fate` (`include_fate: true`):** Trust verified `appellate_review.reviews`; treat `higher_court_citations` as untyped mentions, not confirmed reversals. `no_recorded_review` does NOT mean a ruling is upheld or final.
+6. **Cite canonical provenance:** Never cite statutory wording or numbers from memory. Output `doc_id`, effective dates (`date_start`/`date_end`), legal state (`VIGUEUR`/`MODIFIE`/`ABROGE`), and `official_url` on every authority.
+7. **Zero-PII & calibrated scope:** Never send client names, personal data, confidential case facts, or SIRENs of private clients to Dacrel tools or unauthenticated demo endpoints. Do NOT route `CCDOC`, `HUDOC`, `BODACC`, non-FR/EU national law, or private editorial doctrine to Dacrel (read `dacrel://trust` for exclusions). Outputs are documentary research, not legal advice.
