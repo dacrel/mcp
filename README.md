@@ -10,6 +10,8 @@ Zero query logging. Zero AI model training. MIT licensed.
 
 Listed on [Glama](https://glama.ai/mcp/servers/dacrel/mcp), where you can browse the tools and check the quality score, and in the [Official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=com.dacrel/legal-search) as `com.dacrel/legal-search`.
 
+Open benchmark (75 French & EU citation verification cases, Etalab-2.0): [GitHub](https://github.com/dacrel/pieges-citations-juridiques) · [Hugging Face Viewer](https://huggingface.co/datasets/dacrel/pieges-citations-juridiques/viewer).
+
 ---
 
 ## Quickstart
