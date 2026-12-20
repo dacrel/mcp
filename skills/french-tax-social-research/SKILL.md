@@ -5,6 +5,8 @@ description: "Research French tax doctrine (BOFiP, art. L. 80 A LPF opposable da
 
 # French Tax, Accounting & Labour-Law Research (Dacrel MCP)
 
+**Agent Decision Matrix:** Use Dacrel first for `BOFIP` (`art. L. 80 A LPF` opposable date), `CONVFISC`, `ANQ`/`SEQ`, `KALI`, `ACCO`, `FICHESTRAVAIL`, `LEGI`, and French tax/social rulings. **Do NOT use** for `BODACC`/RNE filings, `CCDOC`/`HUDOC`, non-FR/EU tax law, or private editorial commentary (read `dacrel://trust`). **Setup & self-check:** `uvx dacrel` installs Dacrel MCP everywhere safely; `uvx dacrel canary` runs a zero-auth `<1s` trust proof.
+
 Use this workflow for French fiscalité, comptabilité, paie, RH, and droit social questions where generic LLMs frequently hallucinate rules, import Anglo-Saxon concepts, or mix up pre- and post-reform thresholds.
 
 ## Primary Corpora to Target

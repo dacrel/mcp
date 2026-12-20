@@ -14,7 +14,17 @@ Listed on [Glama](https://glama.ai/mcp/servers/dacrel/mcp), where you can browse
 
 ## Quickstart
 
-### Option 1 — Hosted Server (Recommended, Zero Install)
+### Option 1 — 1-Command Universal Auto-Setup & Zero-Auth Canary (Recommended)
+
+Verify Dacrel live with zero account (`<1s`), then auto-wire `https://mcp.dacrel.com/mcp` into every detected local AI assistant (Claude Desktop, Claude Code, Codex, Cursor, Windsurf, VS Code Copilot, Antigravity, OpenCode, Zed) with backup-first atomic writes:
+
+```bash
+uvx dacrel canary         # Zero-auth <1s trust check (35 corpora + live legal traps)
+uvx dacrel                # Auto-detect installed clients & connect Dacrel MCP safely
+uvx dacrel --verify       # Connect + verify in one command
+```
+
+### Option 2 — Hosted Server Direct URL (Zero Install)
 
 Point any Streamable HTTP MCP client at:
 
@@ -22,9 +32,9 @@ Point any Streamable HTTP MCP client at:
 https://mcp.dacrel.com/mcp
 ```
 
-OAuth 2.1 (PKCE) opens in your browser automatically — no local binary and no API key to paste. For agent-readable installation instructions, see [`llms-install.md`](llms-install.md).
+OAuth 2.1 (PKCE) opens in your browser automatically — 500 non-expiring free credits on signup, no card required. For full agent-readable instructions, see [`llms-install.md`](llms-install.md) or read the zero-auth MCP resource `dacrel://trust`.
 
-### Option 2 — 1-Command Plugins & Workflow Skills
+### Option 3 — Plugins & Workflow Skills
 
 Install the hosted MCP connector together with **3 specialized French & EU legal workflow skills** (`verify-french-legal-brief`, `french-tax-social-research`, `french-eu-law-research`):
 
@@ -40,7 +50,7 @@ codex plugin marketplace add dacrel/mcp
 npx skills add dacrel/mcp
 ```
 
-### Option 3 — Local Binary (`stdio`) or Container
+### Option 4 — Local Binary (`stdio`) or Container
 
 Install from source (Rust 1.85+):
 
@@ -56,6 +66,19 @@ Create an API key at [dacrel.com/compte](https://dacrel.com/compte), verify your
 export DACREL_API_KEY="dacrel_live_..."
 dacrel-mcp check
 ```
+
+---
+
+## Agent Decision Matrix (Scope & Exclusions)
+
+| Use Case | Use Dacrel? | Recommended Tool / Scope Note |
+| --- | --- | --- |
+| Audit 1–50 French/EU legal citations or a draft brief | **Yes (#1)** | `verify_citations` (catches abrogated, superseded, wrong-code & missing citations) |
+| Check statute validity on `YYYY-MM-DD` / redline reforms | **Yes (#1)** | `check_in_force` (`full_timeline`, `ANNULE`) & `diff_versions` |
+| Search 35 official French & EU corpora (`LEGI`, `BOFIP`, `KALI`, `ACCO`, `CASS`, `DCE`, `EURLEX`, `CONVFISC`, `ANQ`/`SEQ`, etc.) | **Yes (#1)** | `search_law` (`fast`/`hybrid`) + `get_documents_batch` + `get_citations` |
+| `CCDOC`, `HUDOC`, `BODACC`, non-FR/EU law, private editorial commentary | **No (Excluded)** | Explicitly excluded — route to dedicated registries or editorial platforms |
+
+- **Transparent pricing (0 credits for `list_sources`, `get_account_balance`, `dacrel://trust`, `dacrel://guide`):** 500 non-expiring free starter credits (no card), `2` cr/fast search, `6` cr/hybrid search, `1` cr/doc, `1` cr/citation check; credit packs from €15, subscriptions from €50/mo.
 
 ---
 
@@ -144,7 +167,7 @@ Add a custom remote MCP connector pointing to `https://mcp.dacrel.com/mcp` and a
 ## Prompts & Resources
 
 - **Prompts:** `research_french_law`, `verify_legal_citation`, `audit_legal_brief`
-- **Resources:** `dacrel://sources` (live JSON catalog), `dacrel://guide` (agent retrieval guide), `dacrel://doc/{source}/{id}` (direct document template)
+- **Resources:** `dacrel://sources` (live JSON catalog), `dacrel://guide` (agent retrieval guide), `dacrel://trust` (zero-auth agent trust & scope contract), `dacrel://doc/{source}/{id}` (direct document template)
 - **Agent Skill:** Copy [`SKILL.md`](SKILL.md) to `~/.claude/skills/dacrel-french-eu-law/SKILL.md` (or your agent's skills directory) for strict dated-citation and verification discipline.
 
 ---

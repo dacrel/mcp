@@ -261,9 +261,11 @@ Follow this verification procedure:\n\
 3. **Inspect citing and modifying texts (`get_citations`)**:\n\
    - Call `get_citations` with `direction: \"cited_by\"` (accepting `doc_id` or `citation`, with `sort_by: \"authority\"` for landmark rulings or `\"recent\"` for latest decisions, optional `date_from`, `per_source_limit` `1..=50` so one prolific court does not crowd out other sources, and optional `include_fate: true`) to find modifying/repealing statutes and key interpreting decisions (`CASS`, `JUDICC`, `DCE`, `JADE`, `CONSTIT`).\n\
    - Call `get_citations` with `direction: \"cites\"` to confirm statutory foundations or cross-referenced provisions.\n\
-4. **Deliver a structured verification verdict**:\n\
+4. **Deliver a structured Human-Ready Verification Receipt**:\n\
    - State clearly: **Verified (`in_force`)**, **Superseded (`superseded` — citing `superseded_by`)**, **Repealed (`abrogated` — noting `abrogated_on`)**, **Not Yet In Force (`not_yet_in_force`)**, or **Not Found / Mismatched (`unknown`)**.\n\
-   - Include the exact `doc_id`, version dates (`date_start`/`date_end`), legal state, key wording excerpt from the canonical record, `normative_fate` findings (QPC review and/or verified `appellate_review` vs untyped `higher_court_citations`, explicitly noting that `no_recorded_review` does NOT imply upheld or final), and notable citing or modifying authorities."
+   - Present a crisp Markdown verdict table with columns: `Statut` (🟢 Vérifié / 🟠 Attention / 🔴 Erreur ou abrogé), `Référence`, `doc_id`, `Dates & état`, `Lien officiel` (clickable `official_url` on `legifrance.gouv.fr` / `bofip.impots.gouv.fr` / `eur-lex.europa.eu`), and `Action / correction`.\n\
+   - Include key wording excerpt from the canonical record, `normative_fate` findings (QPC review and/or verified `appellate_review` vs untyped `higher_court_citations`, explicitly noting that `no_recorded_review` does NOT imply upheld or final), and notable citing or modifying authorities.\n\
+   - End with a 1-line provenance footer: *Vérifié sur sources officielles via Dacrel (aucune journalisation des requêtes, aucun entraînement IA).*"
     );
 
     Ok(json!({
@@ -346,10 +348,11 @@ Follow this step-by-step audit workflow:\n\
    - For decisive statutes and lower-court rulings (`JUDILIBRE`, `CAPP`, `DCA`, `DTA`) relied on by the brief, run `check_in_force`, `get_document`, or `get_citations` (`direction: \"cited_by\"`, `per_source_limit` `1..=50`, optional `date_from`) with `include_fate: true` to inspect `normative_fate` (Conseil constitutionnel QPC review and verified `appellate_review` vs untyped `higher_court_citations`).\n\
    - **Strict open-world caveat**: distinguish verified `appellate_review` entries (`reviews`) from untyped `higher_court_citations` (mere mentions, not verified appellate review), and **never** treat `no_recorded_review` as implying a lower-court decision was upheld or is final.\n\
    - Batch-hydrate decisive texts in one round-trip with `get_documents_batch` (or read `dacrel://doc/{{source}}/{{id}}`) so every correction quotes canonical wording.\n\
-4. **Deliver a crisp legal audit report**:\n\
+4. **Deliver a standardized Human-Ready Verification Receipt**:\n\
    - Start with an overall verdict (`CLEAN` vs `FLAGGED` with issue counts).\n\
-   - Present a citation-by-citation audit table with: original citation, status, canonical `doc_id`, `official_url`, issue details (`abrogated_on` / `superseded_by` / `reason` / `suggested_citation` / `normative_fate` QPC or verified `appellate_review` flags), and exact redrafting recommendation.\n\
-   - Include concise redline summaries from `diff_versions` for any amended statutes and clearly state the open-world caveat whenever `no_recorded_review` is reported."
+   - Present a citation-by-citation Markdown verdict table with columns: `Statut` (🟢 En vigueur / 🟠 Modifié ou point d'attention / 🔴 Abrogé, annulé, mauvais code ou introuvable), `Référence citée`, `doc_id`, `Lien officiel` (clickable `official_url` on `.gouv.fr` or `eur-lex.europa.eu`), `Diagnostic` (`abrogated_on` / `superseded_by` / `reason` / `suggested_citation` / `normative_fate` QPC or verified `appellate_review` flags), and `Correction recommandée`.\n\
+   - Include concise redline summaries from `diff_versions` for any amended statutes and clearly state the open-world caveat whenever `no_recorded_review` is reported.\n\
+   - End with a 1-line provenance footer: *Vérifié sur sources officielles via Dacrel (aucune journalisation des requêtes, aucun entraînement IA).*"
     );
 
     Ok(json!({

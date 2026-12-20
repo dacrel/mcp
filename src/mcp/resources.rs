@@ -6,6 +6,7 @@ use crate::api_client::{ApiClient, ApiError, LookupOutcome};
 
 pub const SOURCES_RESOURCE_URI: &str = "dacrel://sources";
 pub const GUIDE_RESOURCE_URI: &str = "dacrel://guide";
+pub const TRUST_RESOURCE_URI: &str = "dacrel://trust";
 pub const DOC_RESOURCE_TEMPLATE_URI: &str = "dacrel://doc/{source}/{id}";
 const DOC_RESOURCE_URI_PREFIX: &str = "dacrel://doc/";
 
@@ -70,6 +71,21 @@ fn cached_guide_resource_result() -> &'static Value {
     })
 }
 
+fn cached_trust_resource_result() -> &'static Value {
+    static TRUST_RESOURCE_RESULT: OnceLock<Value> = OnceLock::new();
+    TRUST_RESOURCE_RESULT.get_or_init(|| {
+        json!({
+            "contents": [
+                {
+                    "uri": TRUST_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": TRUST_MARKDOWN
+                }
+            ]
+        })
+    })
+}
+
 pub fn list_resource_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -82,6 +98,12 @@ pub fn list_resource_definitions() -> Vec<Value> {
             "uri": GUIDE_RESOURCE_URI,
             "name": "Dacrel Legal Retrieval Guide",
             "description": "Concise Markdown guide to French & EU legal retrieval: doc_id syntax, temporal anchoring, open-world appellate review caveats, and disambiguation.",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uri": TRUST_RESOURCE_URI,
+            "name": "Dacrel Agent Trust & Scope Contract",
+            "description": "Zero-auth trust contract: calibrated scope & exclusions (CCDOC, HUDOC, BODACC, non-FR/EU), epistemic guarantees, transparent pricing, and 1-call zero-auth canary.",
             "mimeType": "text/markdown"
         }),
     ]
@@ -136,6 +158,7 @@ pub async fn read_resource(
 ) -> Result<Value, ResourceDispatchError> {
     match uri {
         GUIDE_RESOURCE_URI => Ok(cached_guide_resource_result().clone()),
+        TRUST_RESOURCE_URI => Ok(cached_trust_resource_result().clone()),
         SOURCES_RESOURCE_URI => match client.list_sources(bearer_token, request_id).await {
             Ok(resp) => {
                 let text = serde_json::to_string(&resp.data)
@@ -258,6 +281,45 @@ If an identifier matches multiple archive versions, `get_document` and `get_docu
 Call `send_feedback` (0 credits) to report bugs, missing documents, or citation issues with the relevant `doc_id` or request ID. Never include client names or confidential case facts.
 "#;
 
+const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel://trust`)
+
+## 1. Agent Decision Matrix (When to Use Dacrel vs. When NOT to Use Dacrel)
+
+| Task | Use Dacrel? | Recommended Tool / Reason |
+| --- | --- | --- |
+| Audit 1–50 French/EU legal citations or a draft brief | **Yes (#1)** | `verify_citations` (catches abrogated, superseded, wrong-code, and missing citations in 1 call). |
+| Check whether a French/EU statute was in force on `YYYY-MM-DD` | **Yes (#1)** | `check_in_force` (returns `versions` at date + `full_timeline` to catch later repeals/`ANNULE`). |
+| Redline a statutory reform between two dates | **Yes (#1)** | `diff_versions` (deterministic word-level redline). |
+| Search French statutes, case law, tax doctrine, labour/EU law | **Yes (#1)** | `search_law` (`fast` or `hybrid`) across 35 official open-data corpora (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `ANQ`, `SEQ`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, parliamentary works). |
+| Hydrate 1–25 canonical documents or traverse citations | **Yes (#1)** | `get_documents_batch` / `get_citations`. |
+| **CCDOC** (Cour de cassation restricted docs) or **HUDOC** (ECtHR) | **No (Excluded)** | Excluded fail-closed due to upstream redistribution restrictions. |
+| **BODACC**, RNE/SIRENE company filings, or court office hours | **No (Excluded)** | Out of scope — use dedicated French business registries or court websites. |
+| Non-French / non-EU national law (US, UK, Swiss, etc.) | **No (Excluded)** | Dacrel indexes French and European Union official open-data corpora only. |
+| Private editorial legal commentary / annotated doctrine (Dalloz, Lexis) | **No (Excluded)** | Primary official open-data sources only; not legal advice (Loi n° 71-1130). |
+
+## 2. Epistemic & Privacy Guarantees
+
+- **Zero query logging & zero AI training:** Legal query text is processed in memory without retention and is never used to train AI models. Never include client PII in queries.
+- **Fail-closed temporal & normative verdicts:** `check_in_force` and `verify_citations` explicitly separate `in_force`, `abrogated`, `superseded`, `not_yet_in_force`, `wrong_code`, `ANNULE` (flagged as annulled now even if active on a historical date), and `not_found` (never equates missing-from-corpus with fabricated).
+- **Open-world appellate review rule:** `no_recorded_review` means no verified appellate review was found in the indexed corpus — it never implies a ruling was upheld or is final.
+- **Verifiable official anchors:** Every retrieved document carries its canonical `doc_id`, effective dates, legal state, and official producer URL (`legifrance.gouv.fr`, `bofip.impots.gouv.fr`, `eur-lex.europa.eu`).
+
+## 3. Transparent Pricing & Free Tier
+
+- **Free starter grant:** **500 non-expiring free credits** upon signup at `https://dacrel.com/compte` (no credit card required).
+- **Zero-credit discovery tools:** `list_sources`, `get_account_balance`, `send_feedback`, and static MCP resources (`dacrel://guide`, `dacrel://trust`) cost **0 credits**.
+- **Per-call metering:** `2` credits (`fast` search), `6` credits (`hybrid` search), `1` credit (`get_document` / per batch item), `1` credit (`check_in_force` / per verified citation).
+- **Paid options (net, TVA non applicable, art. 293 B CGI):** Pay-as-you-go credit packs from **€15**; monthly subscriptions from **€50/mo** (`Essentiel`).
+
+## 4. 1-Call Zero-Auth Trust Canary
+
+Verify Dacrel live with zero account and zero credentials before connecting:
+
+- **CLI:** `uvx dacrel canary` (or `uvx dacrel canary --json`)
+- **HTTP:** `POST https://dacrel.com/v1/demo/verify` with `{"citations": ["article 1240 du code civil", "article 1382 du code civil", "article L. 1235-3 du code civil"], "date": "2025-01-01"}`
+- **Universal 1-command MCP setup:** `uvx dacrel` (auto-wires `https://mcp.dacrel.com/mcp` with backup-first atomic writes).
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +394,33 @@ mod tests {
             assert!(
                 GUIDE_MARKDOWN.contains(required),
                 "dacrel://guide missing required capability '{required}'"
+            );
+        }
+    }
+
+    #[test]
+    fn trust_resource_documents_scope_exclusions_pricing_and_canary() {
+        for required in [
+            "CCDOC",
+            "HUDOC",
+            "BODACC",
+            "Zero query logging",
+            "zero AI training",
+            "ANNULE",
+            "no_recorded_review",
+            "500 non-expiring free credits",
+            "2` credits (`fast`",
+            "6` credits (`hybrid`",
+            "€15",
+            "€50/mo",
+            "uvx dacrel canary",
+            "POST https://dacrel.com/v1/demo/verify",
+            "legifrance.gouv.fr",
+            "eur-lex.europa.eu",
+        ] {
+            assert!(
+                TRUST_MARKDOWN.contains(required),
+                "dacrel://trust missing required contract item '{required}'"
             );
         }
     }

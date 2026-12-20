@@ -2876,9 +2876,13 @@ async fn resources_list_and_read_guide_and_sources() {
         .iter()
         .map(|r| r["uri"].as_str().unwrap())
         .collect();
-    assert_eq!(uris, vec!["dacrel://sources", "dacrel://guide"]);
+    assert_eq!(
+        uris,
+        vec!["dacrel://sources", "dacrel://guide", "dacrel://trust"]
+    );
     assert_eq!(resources[0]["mimeType"], "application/json");
     assert_eq!(resources[1]["mimeType"], "text/markdown");
+    assert_eq!(resources[2]["mimeType"], "text/markdown");
 
     let templates_resp = server
         .handle_payload(
@@ -2921,6 +2925,31 @@ async fn resources_list_and_read_guide_and_sources() {
     assert!(!guide_text.contains("CETAT"));
     assert!(guide_text.contains("DCE"));
     assert!(guide_text.contains("JADE"));
+    assert!(mock_state.recorded.lock().unwrap().is_empty());
+
+    // 2b. resources/read dacrel://trust (pure local, zero upstream requests)
+    let trust_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "resources/read",
+                "params": { "uri": "dacrel://trust" }
+            }),
+            None,
+        )
+        .await
+        .response
+        .unwrap();
+    let trust_item = &trust_resp["result"]["contents"][0];
+    assert_eq!(trust_item["uri"], "dacrel://trust");
+    assert_eq!(trust_item["mimeType"], "text/markdown");
+    let trust_text = trust_item["text"].as_str().unwrap();
+    assert!(trust_text.contains("CCDOC"));
+    assert!(trust_text.contains("HUDOC"));
+    assert!(trust_text.contains("BODACC"));
+    assert!(trust_text.contains("500 non-expiring free credits"));
+    assert!(trust_text.contains("uvx dacrel canary"));
     assert!(mock_state.recorded.lock().unwrap().is_empty());
 
     // 3. resources/read dacrel://sources (live GET /v1/sources)
@@ -6897,7 +6926,7 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
         );
         assert_eq!(
             card["resources"],
-            json!(["dacrel://sources", "dacrel://guide"])
+            json!(["dacrel://sources", "dacrel://guide", "dacrel://trust"])
         );
         assert_eq!(
             card["resource_templates"],
