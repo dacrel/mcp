@@ -1,8 +1,8 @@
-# dacrel-mcp
+# dacrel-mcp — Légifrance, BOFiP & French/EU Law MCP Server
 
-Model Context Protocol (MCP) server for the [Dacrel](https://dacrel.com) French and European Union legal research API.
+Model Context Protocol (MCP) server for **French law (*droit français*)** and **European Union law** powered by [Dacrel](https://dacrel.com): search **Légifrance** (*legifrance* `LEGI`, `JORF`, `KALI`), **BOFiP**, **Cour de cassation** (`CASS`, `JUDICC`, `JUDILIBRE`), **Conseil d'État** (`DCE`, `JADE`), **Conseil constitutionnel**, **CNIL**, and **EUR-Lex** directly from your AI assistant.
 
-Connect Claude, Cursor, ChatGPT, Mistral Le Chat, Codex, Gemini CLI, or any MCP client to **35 official French & EU open-data legal corpora** — returning exact `doc_id`, effective dates, legal state (`VIGUEUR`/`ABROGE`), and 1-click official permalinks (`legifrance.gouv.fr`, `eur-lex.europa.eu`) on every result.
+Connect Claude, Cursor, ChatGPT, Mistral Vibe Work (Le Chat), Codex, Gemini CLI, or any MCP client to **35 official French & EU open-data legal corpora** — returning exact `doc_id`, effective dates, legal state (`VIGUEUR`/`ABROGE`), deterministic citation verification, statutory redlines, and 1-click official permalinks (`legifrance.gouv.fr`, `bofip.impots.gouv.fr`, `eur-lex.europa.eu`) on every result.
 
 Zero query logging. Zero AI model training. MIT licensed.
 
@@ -22,15 +22,33 @@ Point any Streamable HTTP MCP client at:
 https://mcp.dacrel.com/mcp
 ```
 
-OAuth 2.1 (PKCE) opens in your browser automatically — no local binary and no API key to paste.
+OAuth 2.1 (PKCE) opens in your browser automatically — no local binary and no API key to paste. For agent-readable installation instructions, see [`llms-install.md`](llms-install.md).
 
-### Option 2 — Local Binary (`stdio`)
+### Option 2 — 1-Command Plugins & Workflow Skills
+
+Install the hosted MCP connector together with **3 specialized French & EU legal workflow skills** (`verify-french-legal-brief`, `french-tax-social-research`, `french-eu-law-research`):
+
+```bash
+# Claude Code plugin marketplace
+claude plugin marketplace add dacrel/mcp
+claude plugin install dacrel@dacrel
+
+# Codex CLI plugin marketplace
+codex plugin marketplace add dacrel/mcp
+
+# Universal agent skills (skills.sh)
+npx skills add dacrel/mcp
+```
+
+### Option 3 — Local Binary (`stdio`) or Container
 
 Install from source (Rust 1.85+):
 
 ```bash
 cargo install --git https://github.com/dacrel/mcp
 ```
+
+A multi-stage [`Dockerfile`](Dockerfile) for `dacrel-mcp stdio` is also staged in this repository *(Status: Pending Glama build test)*.
 
 Create an API key at [dacrel.com/compte](https://dacrel.com/compte), verify your setup (0 credits), then connect your client:
 
