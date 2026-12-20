@@ -313,7 +313,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_citations",
             "title": "Traverse Legal Citations",
-            "description": "Traverse the legal citation graph for a canonical doc_id or natural legal citation to list texts it cites ('cites') or authorities that cite it ('cited_by'), with ranking, date, and source filters.",
+            "description": "Traverse the legal citation graph for a canonical doc_id or natural citation to list texts it cites ('cites') or authorities citing it ('cited_by'), with sort_by ('authority'|'recent'), date/date_from, and sources/exclude filters. Read-only, billed at 2 credits (10,000 micro) per call. Returns up to limit edges (1-100, default 25; optional per_source_limit 1-50 for 'cited_by'), returning an empty list when no indexed citation exists (open-world: unindexed citations are omitted, not asserted absent). Optional enrichments: include_titles (default true), include_snippets (default false, bounded by snippet_max_chars 80-2000), and include_fate (default false, 'cited_by' only, adds deterministic QPC/appellate normative_fate).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
