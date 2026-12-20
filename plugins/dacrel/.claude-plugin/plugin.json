@@ -1,7 +1,7 @@
 {
   "name": "dacrel",
   "description": "Official French & EU legal research, citation verification, and statutory redlines across 35 open-data corpora (Légifrance, BOFiP, KALI, ACCO, Cour de cassation, Conseil d'État, CNIL, EUR-Lex, CONVFISC, ANQ/SEQ). Exposes 10 MCP tools over OAuth 2.1 and 3 workflow skills.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": {
     "name": "Dacrel"
   },

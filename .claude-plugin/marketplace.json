@@ -9,7 +9,7 @@
       "name": "dacrel",
       "source": "./plugins/dacrel",
       "description": "Connect your agent to 35 official French & EU open-data legal corpora (Légifrance/LEGI, JORF, BOFiP, KALI, ACCO, Cour de cassation, Judilibre, Conseil d'État, Conseil constitutionnel, CNIL, EUR-Lex, CONVFISC, ANQ/SEQ). Includes 10 MCP tools over OAuth 2.1 plus 3 specialized workflow skills for brief citation verification, French tax & labour-law research, and dated French/EU legal research.",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "author": {
         "name": "Dacrel"
       },
