@@ -458,7 +458,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "verify_citations",
             "title": "Verify Legal Citations",
-            "description": "Batch cite-check 1 to 50 French/EU legal citations or extract and verify citations from raw draft text in one call. Detects valid_in_force, abrogated, superseded, not_yet_in_force, wrong_code, not_found, and ambiguous citations with official URLs and suggested fixes.",
+            "description": "Batch cite-check 1 to 50 French/EU legal citations or extract and verify citations from raw draft text in one call. Detects valid_in_force, abrogated, superseded, not_yet_in_force, wrong_code, metadata_mismatch, not_found, and ambiguous citations with official URLs, excerpts, caution_note warnings (e.g. reassigned article numbers), and suggested fixes.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -3686,6 +3686,33 @@ fn format_normative_fate_section(out: &mut String, fate: &serde_json::Map<String
     }
 }
 
+fn format_optional_text_field(
+    out: &mut String,
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) {
+    match obj.get(key) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                let _ = writeln!(out, "   {key}: (empty)");
+            } else {
+                let normalized = s.replace("\r\n", "\n");
+                let mut lines = normalized.split('\n');
+                if let Some(first) = lines.next() {
+                    let _ = writeln!(out, "   {key}: {first}");
+                    for line in lines {
+                        let _ = writeln!(out, "     {line}");
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            let _ = writeln!(out, "   {key}: {other}");
+        }
+    }
+}
+
 fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
     let results = value.get("results").and_then(Value::as_array);
     let count = results.map(|r| r.len()).unwrap_or(0);
@@ -3713,12 +3740,21 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
     }
 
     if let Some(sum) = summary {
+        let meta_mismatch = sum
+            .get("metadata_mismatch")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let item_has_meta_mismatch = results.is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("status").and_then(Value::as_str) == Some("metadata_mismatch")
+            })
+        });
         if total == 0 {
             out.push_str(
                 "Verdict: NO CITATIONS FOUND (0 citations extracted; nothing verified)\n",
             );
         } else if let Some(clean) = sum.get("clean").and_then(Value::as_bool) {
-            if clean {
+            if clean && meta_mismatch == 0 && !item_has_meta_mismatch {
                 out.push_str("Verdict: CLEAN (all citations valid and in force)\n");
             } else {
                 let valid = sum
@@ -3729,7 +3765,10 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                     .get("adverse_fate")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let status_issues = total.saturating_sub(valid);
+                let status_issues = total
+                    .saturating_sub(valid)
+                    .max(meta_mismatch)
+                    .max(u64::from(item_has_meta_mismatch));
                 if status_issues == 0 && adverse > 0 {
                     let _ = writeln!(
                         out,
@@ -3761,6 +3800,7 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
             "superseded",
             "not_yet_in_force",
             "wrong_code",
+            "metadata_mismatch",
             "not_found",
             "ambiguous",
         ] {
@@ -3868,6 +3908,8 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                 if let Some(sugg) = str_field(obj, "suggested_citation") {
                     let _ = writeln!(out, "   suggested_citation: {sugg}");
                 }
+                format_optional_text_field(&mut out, obj, "caution_note");
+                format_optional_text_field(&mut out, obj, "excerpt");
                 if obj.get("adverse_fate").and_then(Value::as_bool) == Some(true) {
                     out.push_str("   adverse_fate: true\n");
                 }
@@ -5092,6 +5134,141 @@ mod tests {
             text.contains("Verdict: NO CITATIONS FOUND (0 citations extracted; nothing verified)"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn format_verify_surfaces_metadata_mismatch_caution_note_and_excerpt_distinctly() {
+        // 1. Tool schema description advertises metadata_mismatch, caution_note, and excerpt.
+        let tools = list_tool_definitions();
+        let verify_tool = tools
+            .iter()
+            .find(|t| t["name"] == "verify_citations")
+            .expect("verify_citations tool definition");
+        let desc = verify_tool["description"].as_str().expect("description");
+        for term in ["metadata_mismatch", "caution_note", "excerpt"] {
+            assert!(
+                desc.contains(term),
+                "verify_citations description missing '{term}': {desc}"
+            );
+        }
+
+        // 2. Full safety signals: metadata_mismatch, recycled-article caution_note, unicode/multiline excerpt.
+        let payload = json!({
+            "request_id": "req_ver_safety",
+            "elapsed_ms": 4.2,
+            "as_of_date": "2015-06-15",
+            "summary": {
+                "total": 4,
+                "valid_in_force": 3,
+                "abrogated": 0,
+                "superseded": 0,
+                "not_yet_in_force": 0,
+                "wrong_code": 0,
+                "metadata_mismatch": 1,
+                "not_found": 0,
+                "ambiguous": 0,
+                "clean": false
+            },
+            "results": [
+                {
+                    "citation": "art. 1240 C. civ.",
+                    "status": "valid_in_force",
+                    "doc_id": "LEGI:LEGIARTI000006437054",
+                    "title": "Code civil — Article 1240 (version pré-2016)",
+                    "caution_note": "Numéro réattribué au 1er oct. 2016 (ord. n° 2016-131, objet antérieur : « Du paiement avec subrogation ») : vérifiez que l'objet du texte correspond à votre contexte.",
+                    "excerpt": "§ 1er — La subrogation établie par les articles précédents a lieu tant contre les cautions que contre les débiteurs.\n« Tout paiement » réalisé avec œuvre d'équité produit ses effets à l'égard des tiers."
+                },
+                {
+                    "citation": "Cass. 3e civ., 5 juin 2013, n° 12-17.024",
+                    "status": "metadata_mismatch",
+                    "doc_id": "INCA:JURITEXT000027710314",
+                    "reason": "Chamber mismatch: cited 3e civ., resolved Chambre sociale; date mismatch: cited 2013-06-05, resolved 2013-07-10.",
+                    "caution_note": null,
+                    "excerpt": ""
+                },
+                {
+                    "citation": "art. 1104 C. civ.",
+                    "status": "valid_in_force",
+                    "doc_id": "LEGI:LEGIARTI000032040768",
+                    "caution_note": "",
+                    "excerpt": "   "
+                },
+                {
+                    "citation": "art. 1241 C. civ.",
+                    "status": "valid_in_force",
+                    "doc_id": "LEGI:LEGIARTI000032041565"
+                }
+            ]
+        });
+        let text = format_verify_response(&payload, &ResponseMetadata::default());
+
+        assert!(
+            text.contains("Verdict: FLAGGED (1 issue(s) detected)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Summary: valid_in_force=3 | metadata_mismatch=1"),
+            "{text}"
+        );
+        // Recycled article caution_note preserved.
+        assert!(
+            text.contains("caution_note: Numéro réattribué au 1er oct. 2016 (ord. n° 2016-131, objet antérieur : « Du paiement avec subrogation »)"),
+            "{text}"
+        );
+        // Unicode + multiline excerpt preserved verbatim with continuation indent.
+        assert!(
+            text.contains("   excerpt: § 1er — La subrogation établie par les articles précédents a lieu tant contre les cautions que contre les débiteurs.\n     « Tout paiement » réalisé avec œuvre d'équité produit ses effets à l'égard des tiers."),
+            "{text}"
+        );
+        // Item 2: metadata_mismatch + reason + null caution_note omitted + empty excerpt distinct.
+        assert!(text.contains("2. [metadata_mismatch] Cass. 3e civ., 5 juin 2013, n° 12-17.024"), "{text}");
+        assert!(text.contains("Chamber mismatch: cited 3e civ."), "{text}");
+        let item2_block = text.split("2. [metadata_mismatch]").nth(1).unwrap().split("3. [valid_in_force]").next().unwrap();
+        assert!(!item2_block.contains("caution_note:"), "null caution_note must be omitted: {item2_block}");
+        assert!(item2_block.contains("   excerpt: (empty)"), "empty string excerpt must stay distinct from None: {item2_block}");
+        // Item 3: empty string caution_note and whitespace-only excerpt rendered distinctly as (empty).
+        let item3_block = text.split("3. [valid_in_force]").nth(1).unwrap().split("4. [valid_in_force]").next().unwrap();
+        assert!(item3_block.contains("   caution_note: (empty)"), "empty caution_note must stay distinct from None: {item3_block}");
+        assert!(item3_block.contains("   excerpt: (empty)"), "whitespace-only excerpt must stay distinct from None: {item3_block}");
+        // Item 4: omitted keys emit neither line.
+        let item4_block = text.split("4. [valid_in_force]").nth(1).unwrap();
+        assert!(!item4_block.contains("caution_note:"), "omitted caution_note must be absent: {item4_block}");
+        assert!(!item4_block.contains("excerpt:"), "omitted excerpt must be absent: {item4_block}");
+
+        // 3. Zero metadata_mismatch omitted from Summary; fail-closed if upstream claims clean=true despite metadata_mismatch item/count.
+        let zero_mm = json!({
+            "summary": {
+                "total": 1,
+                "valid_in_force": 1,
+                "metadata_mismatch": 0,
+                "clean": true
+            },
+            "results": [
+                { "citation": "art. 1240 C. civ.", "status": "valid_in_force" }
+            ]
+        });
+        let zero_mm_text = format_verify_response(&zero_mm, &ResponseMetadata::default());
+        assert!(zero_mm_text.contains("Verdict: CLEAN"), "{zero_mm_text}");
+        assert!(!zero_mm_text.contains("metadata_mismatch="), "{zero_mm_text}");
+
+        let contradictory = json!({
+            "summary": {
+                "total": 1,
+                "valid_in_force": 1,
+                "clean": true
+            },
+            "results": [
+                {
+                    "citation": "Cass. soc., 1 janv. 2020, n° 19-00.001",
+                    "status": "metadata_mismatch",
+                    "caution_note": { "unexpected": true }
+                }
+            ]
+        });
+        let contra_text = format_verify_response(&contradictory, &ResponseMetadata::default());
+        assert!(!contra_text.contains("Verdict: CLEAN"), "must never claim CLEAN on metadata_mismatch: {contra_text}");
+        assert!(contra_text.contains("Verdict: FLAGGED (1 issue(s) detected)"), "{contra_text}");
+        assert!(contra_text.contains("caution_note: {\"unexpected\":true}"), "unexpected non-string caution_note must not be dropped: {contra_text}");
     }
 
     #[test]
