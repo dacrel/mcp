@@ -96,6 +96,7 @@ pub struct HttpServerConfig {
     pub metrics_token: Option<String>,
     pub allowed_origins: Vec<String>,
     pub max_inflight: usize,
+    pub openai_apps_challenge: Option<String>,
 }
 
 impl fmt::Debug for HttpServerConfig {
@@ -110,6 +111,7 @@ impl fmt::Debug for HttpServerConfig {
             )
             .field("allowed_origins", &self.allowed_origins)
             .field("max_inflight", &self.max_inflight)
+            .field("openai_apps_challenge", &self.openai_apps_challenge)
             .finish()
     }
 }
@@ -135,6 +137,14 @@ impl HttpServerConfig {
 
     pub fn normalized_metrics_token(&self) -> Option<String> {
         self.metrics_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    pub fn normalized_openai_apps_challenge(&self) -> Option<String> {
+        self.openai_apps_challenge
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -204,6 +214,7 @@ struct AppState {
     oauth_issuer: Option<String>,
     public_url: Option<String>,
     metrics_token: Option<String>,
+    openai_apps_challenge: Option<String>,
     allowed_origins: Vec<String>,
     is_loopback_bind: bool,
     bind_fallback: String,
@@ -231,6 +242,7 @@ pub fn build_router_with_options(
     let oauth_issuer = config.normalized_oauth_issuer();
     let public_url = config.normalized_public_url();
     let metrics_token = config.normalized_metrics_token();
+    let openai_apps_challenge = config.normalized_openai_apps_challenge();
 
     let mut allowed_origins: Vec<String> = config
         .allowed_origins
@@ -256,6 +268,7 @@ pub fn build_router_with_options(
         oauth_issuer,
         public_url,
         metrics_token,
+        openai_apps_challenge,
         allowed_origins,
         is_loopback_bind: config.bind.ip().is_loopback(),
         bind_fallback: format!("http://{}", config.bind),
@@ -293,6 +306,10 @@ pub fn build_router_with_options(
         .route(
             "/.well-known/mcp.json",
             get(mcp_server_card_handler).options(well_known_cors_preflight_handler),
+        )
+        .route(
+            "/.well-known/openai-apps-challenge",
+            get(openai_apps_challenge_handler).options(well_known_cors_preflight_handler),
         )
         .route(
             "/",
@@ -845,6 +862,35 @@ async fn well_known_cors_preflight_handler(headers: HeaderMap) -> Response {
     let request_id = resolve_request_id(&headers);
     let mut resp = StatusCode::NO_CONTENT.into_response();
     attach_request_id(resp.headers_mut(), &request_id);
+    add_public_cors_headers(resp.headers_mut());
+    resp
+}
+
+/// `GET` / `HEAD /.well-known/openai-apps-challenge` — serves the exact OpenAI Apps
+/// domain verification token as `text/plain; charset=utf-8` with no trailing newline.
+async fn openai_apps_challenge_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = resolve_request_id(&headers);
+    let Some(ref token) = state.openai_apps_challenge else {
+        let mut resp = json_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "OpenAI Apps domain verification challenge is not configured.",
+            &request_id,
+            true,
+        );
+        add_public_cors_headers(resp.headers_mut());
+        return resp;
+    };
+
+    let mut resp = (StatusCode::OK, token.clone()).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    attach_no_store_and_request_id(resp.headers_mut(), &request_id);
     add_public_cors_headers(resp.headers_mut());
     resp
 }
@@ -2266,6 +2312,7 @@ mod tests {
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         };
 
         assert_eq!(
@@ -2333,6 +2380,7 @@ mod tests {
             metrics_token: Some("super_secret_metrics_tok_999".to_string()),
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         };
         let dbg = format!("{cfg:?}");
         assert!(
@@ -2456,6 +2504,7 @@ mod tests {
                 oauth_issuer: None,
                 public_url: public_url.map(ToOwned::to_owned),
                 metrics_token: None,
+                openai_apps_challenge: None,
                 allowed_origins: origins,
                 is_loopback_bind: true,
                 bind_fallback: "http://127.0.0.1:8090".to_string(),
@@ -2606,6 +2655,7 @@ mod tests {
                 metrics_token: None,
                 allowed_origins: Vec::new(),
                 max_inflight: 4,
+                openai_apps_challenge: None,
             },
         )
     }
@@ -3109,5 +3159,82 @@ mod tests {
                 Some("no-store")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn openai_apps_challenge_route_returns_404_when_unconfigured_and_exact_token_when_set() {
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        let make_app = |token: Option<&str>| {
+            let api =
+                crate::api_client::ApiClient::new("http://127.0.0.1:1", Duration::from_secs(1))
+                    .unwrap();
+            build_router(
+                McpServer::new(api),
+                HttpServerConfig {
+                    bind: "127.0.0.1:8090".parse().unwrap(),
+                    oauth_issuer: Some("https://dacrel.com".to_string()),
+                    public_url: Some("https://mcp.dacrel.com".to_string()),
+                    metrics_token: None,
+                    allowed_origins: Vec::new(),
+                    max_inflight: 4,
+                    openai_apps_challenge: token.map(ToOwned::to_owned),
+                },
+            )
+        };
+
+        for unset in [None, Some("   ")] {
+            let app = make_app(unset);
+            let req = Request::builder()
+                .method("GET")
+                .uri("/.well-known/openai-apps-challenge")
+                .body(Body::empty())
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "unset={unset:?}");
+        }
+
+        const TOKEN: &str = "WfUFdyXzhIXHTw4gQwCBfJP4v3PqTV8S5iQzPBVThRY";
+        let app = make_app(Some(TOKEN));
+
+        let get_req = Request::builder()
+            .method("GET")
+            .uri("/.well-known/openai-apps-challenge")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let bytes = to_bytes(resp.into_body(), MAX_BODY_BYTES).await.unwrap();
+        assert_eq!(bytes.len(), 43);
+        assert_eq!(bytes.as_ref(), TOKEN.as_bytes());
+
+        let head_req = Request::builder()
+            .method("HEAD")
+            .uri("/.well-known/openai-apps-challenge")
+            .body(Body::empty())
+            .unwrap();
+        let head_resp = app.clone().oneshot(head_req).await.unwrap();
+        assert_eq!(head_resp.status(), StatusCode::OK);
+
+        let opts_req = Request::builder()
+            .method("OPTIONS")
+            .uri("/.well-known/openai-apps-challenge")
+            .body(Body::empty())
+            .unwrap();
+        let opts_resp = app.oneshot(opts_req).await.unwrap();
+        assert_eq!(opts_resp.status(), StatusCode::NO_CONTENT);
     }
 }

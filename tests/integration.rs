@@ -1595,6 +1595,7 @@ async fn start_mcp_http_server_with_options(
             metrics_token: metrics_token.map(ToOwned::to_owned),
             allowed_origins,
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -3461,6 +3462,7 @@ async fn metrics_endpoint_fail_closed_loopback_proxy_headers_and_token_auth() {
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
     let oneshot_resp = router
@@ -3939,6 +3941,7 @@ async fn public_url_strips_trailing_mcp_and_loopback_origin_blocks_dns_rebinding
             metrics_token: None,
             allowed_origins: vec!["http://localhost:6274".to_string()],
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
     let explicit_ok = explicit_app
@@ -4317,6 +4320,7 @@ async fn otel_tracing_body() {
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -5017,6 +5021,7 @@ async fn http_inbound_admission_semaphore_sheds_load_with_503_and_retry_after() 
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: 2,
+            openai_apps_challenge: None,
         },
     );
     tokio::spawn(async move {
@@ -5554,6 +5559,7 @@ async fn http_503_admission_shed_runs_before_body_read_after_origin_check_and_re
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: 1,
+            openai_apps_challenge: None,
         },
     );
     tokio::spawn(async move {
@@ -8051,6 +8057,7 @@ async fn non_loopback_bind_enforces_allowed_origins_and_rejects_null_or_unlisted
             metrics_token: None,
             allowed_origins: vec!["https://claude.ai".to_string()],
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -8189,6 +8196,7 @@ async fn non_loopback_bind_enforces_allowed_origins_and_rejects_null_or_unlisted
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
     let rejected = app_empty
@@ -8677,6 +8685,7 @@ async fn mcp3_oauth_metadata_and_server_card_block_spoofing_and_cache_poisoning(
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -8731,6 +8740,7 @@ async fn mcp3_oauth_metadata_and_server_card_block_spoofing_and_cache_poisoning(
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -8799,6 +8809,7 @@ async fn mcp3_oauth_metadata_and_server_card_block_spoofing_and_cache_poisoning(
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
     for path in [
@@ -8847,6 +8858,7 @@ async fn mcp_protocol_version_header_validated_on_post_initialize_http_requests(
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -9258,6 +9270,7 @@ async fn bm01_slow_body_times_out_with_408_and_cannot_exhaust_inflight_permits()
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: 1,
+            openai_apps_challenge: None,
         },
         Duration::from_millis(250),
         DEFAULT_HEALTH_CACHE_TTL,
@@ -9339,6 +9352,7 @@ async fn bm02_loopback_bind_without_public_url_rejects_non_loopback_or_missing_h
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 
@@ -9434,6 +9448,7 @@ async fn bm02_loopback_bind_without_public_url_rejects_non_loopback_or_missing_h
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
     let resp = public_app
@@ -9735,6 +9750,7 @@ async fn bm09_health_probe_coalesces_and_caches_and_batch_enforces_response_byte
             metrics_token: None,
             allowed_origins: Vec::new(),
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
         DEFAULT_BODY_READ_TIMEOUT,
         Duration::from_millis(400),
@@ -9840,6 +9856,7 @@ async fn bm10_duplicate_headers_untrusted_traceparent_and_tool_bounds() {
             metrics_token: Some("metrics_secret_bm10".to_string()),
             allowed_origins: vec!["http://localhost:6274".to_string()],
             max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
         },
     );
 

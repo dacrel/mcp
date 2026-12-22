@@ -230,6 +230,10 @@ pub struct HttpArgs {
         value_parser = parse_positive_usize
     )]
     pub max_inflight: usize,
+
+    /// Optional OpenAI Apps domain verification token served at GET /.well-known/openai-apps-challenge.
+    #[arg(long, env = "DACREL_OPENAI_APPS_CHALLENGE")]
+    pub openai_apps_challenge: Option<String>,
 }
 
 impl fmt::Debug for Cli {
@@ -258,6 +262,7 @@ impl fmt::Debug for HttpArgs {
             )
             .field("allowed_origins", &self.allowed_origins)
             .field("max_inflight", &self.max_inflight)
+            .field("openai_apps_challenge", &self.openai_apps_challenge)
             .finish()
     }
 }
@@ -315,6 +320,17 @@ impl Cli {
             if let Some(ref origins) = http.allowed_origins {
                 for raw in origins.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                     validate_http_origin(raw, "--allowed-origins")?;
+                }
+            }
+            if let Some(ref token) = http.openai_apps_challenge {
+                let trimmed = token.trim();
+                if !trimmed.is_empty()
+                    && trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(
+                        "invalid --openai-apps-challenge: token must not contain whitespace or control characters"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -535,5 +551,27 @@ mod tests {
         let check_cli = Cli::try_parse_from(["dacrel-mcp", "check"]).unwrap();
         assert!(matches!(check_cli.command, Some(Command::Check(_))));
         assert!(check_cli.validate().is_ok());
+    }
+
+    #[test]
+    fn cli_validates_openai_apps_challenge_token() {
+        let valid = Cli::try_parse_from([
+            "dacrel-mcp",
+            "http",
+            "--openai-apps-challenge",
+            "WfUFdyXzhIXHTw4gQwCBfJP4v3PqTV8S5iQzPBVThRY",
+        ])
+        .unwrap();
+        assert!(valid.validate().is_ok());
+
+        let blank = Cli::try_parse_from(["dacrel-mcp", "http", "--openai-apps-challenge", "   "])
+            .unwrap();
+        assert!(blank.validate().is_ok());
+
+        for bad in ["tok with space", "tok\nnewline", "tok\ttab", "tok\rreturn"] {
+            let cli = Cli::try_parse_from(["dacrel-mcp", "http", "--openai-apps-challenge", bad])
+                .unwrap();
+            assert!(cli.validate().is_err(), "expected error for {bad:?}");
+        }
     }
 }

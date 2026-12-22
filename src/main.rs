@@ -65,6 +65,7 @@ async fn main() -> ExitCode {
                 metrics_token: args.metrics_token,
                 allowed_origins: parse_allowed_origins(args.allowed_origins.as_deref()),
                 max_inflight: args.max_inflight.max(1),
+                openai_apps_challenge: args.openai_apps_challenge,
             };
             run_http(server, http_config).await
         }
