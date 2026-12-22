@@ -3508,6 +3508,187 @@ async fn metrics_endpoint_fail_closed_loopback_proxy_headers_and_token_auth() {
 }
 
 #[tokio::test]
+async fn metrics_records_client_initializes_and_unknown_tool_without_pii() {
+    let (api_url, _mock_state) = start_mock_api().await;
+    let mcp_url = start_mcp_http_server(
+        &api_url,
+        Some("https://dacrel.com"),
+        Some("https://mcp.dacrel.com"),
+    )
+    .await;
+    let http = reqwest::Client::new();
+
+    let known_clients = [
+        ("claude-code", "1.0.42"),
+        ("Claude Desktop", "0.9.1"),
+        ("cursor", "0.45.0"),
+        ("chatgpt", "2026.1"),
+        ("mistral", "1.0"),
+        ("windsurf", "1.5"),
+        ("vscode", "1.99"),
+        ("zed", "0.175"),
+        ("codex", "0.3"),
+        ("inspector", "0.10"),
+        ("claude.ai", "web"),
+        ("Acme Corp alice@example.com/1.2", "9.9.9"),
+    ];
+
+    for (idx, (name, version)) in known_clients.iter().enumerate() {
+        let resp = http
+            .post(format!("{mcp_url}/mcp"))
+            .header("Authorization", "Bearer dacrel_metrics_user")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": idx + 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-11-25",
+                    "clientInfo": { "name": name, "version": version }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "initialize failed for {name}");
+    }
+
+    // Missing clientInfo and whitespace-only name both map to "unknown"
+    for (id, params) in [
+        (100, json!({ "protocolVersion": "2025-11-25" })),
+        (
+            101,
+            json!({ "protocolVersion": "2025-11-25", "clientInfo": { "name": "   " } }),
+        ),
+    ] {
+        let resp = http
+            .post(format!("{mcp_url}/mcp"))
+            .header("Authorization", "Bearer dacrel_metrics_user")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "initialize",
+                "params": params
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    // Invalid protocolVersion on initialize MUST NOT increment client_initializes
+    let bad_init = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer dacrel_metrics_user")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 123,
+                "clientInfo": { "name": "windsurf", "version": "9.9" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_init.status(), StatusCode::OK);
+    let bad_init_json: Value = bad_init.json().await.unwrap();
+    assert_eq!(bad_init_json["error"]["code"], -32602);
+
+    // Unknown tool call records tool="unknown" without leaking raw tool name
+    let unknown_tool_resp = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer dacrel_metrics_user")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "tools/call",
+            "params": {
+                "name": "secret_customer_tool_alice@example.com",
+                "arguments": {}
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown_tool_resp.status(), StatusCode::OK);
+    let unknown_tool_json: Value = unknown_tool_resp.json().await.unwrap();
+    assert_eq!(unknown_tool_json["error"]["code"], -32602);
+
+    let metrics_resp = http.get(format!("{mcp_url}/metrics")).send().await.unwrap();
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let text = metrics_resp.text().await.unwrap();
+
+    for label in [
+        "claude_code",
+        "claude_desktop",
+        "claude_ai",
+        "cursor",
+        "chatgpt",
+        "mistral",
+        "windsurf",
+        "vscode",
+        "zed",
+        "codex",
+        "inspector",
+        "other",
+    ] {
+        let expected_line = format!("dacrel_mcp_client_initializes_total{{client=\"{label}\"}} 1");
+        assert!(
+            text.contains(&expected_line),
+            "missing expected metric line {expected_line:?} in:\n{text}"
+        );
+    }
+    assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"unknown\"} 2"));
+    assert!(text.contains(
+        "dacrel_mcp_jsonrpc_requests_total{method=\"tools/call\",tool=\"unknown\",outcome=\"rpc_error\"} 1"
+    ));
+    assert!(text.contains(
+        "dacrel_mcp_jsonrpc_errors_total{method=\"tools/call\",tool=\"unknown\",error_kind=\"invalid_params\"} 1"
+    ));
+
+    for forbidden in [
+        "Acme Corp",
+        "alice@example.com",
+        "1.0.42",
+        "9.9.9",
+        "secret_customer_tool",
+        "Claude Desktop",
+        "claude.ai",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "Prometheus output leaked PII/raw string {forbidden:?}"
+        );
+    }
+
+    // Verify stdio transport routes through the same zero-PII metric recording
+    let stdio_server = McpServer::new(ApiClient::new(&api_url, Duration::from_secs(5)).unwrap());
+    let stdio_metrics = Arc::clone(stdio_server.metrics());
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"clientInfo\":{\"name\":\"Claude Code\",\"version\":\"2.0.0\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"nonexistent_private_tool\",\"arguments\":{}}}\n"
+    );
+    let mut output = Vec::new();
+    serve_streams(
+        stdio_server,
+        Some("dacrel_metrics_user".to_string()),
+        BufReader::new(input.as_bytes()),
+        &mut output,
+    )
+    .await
+    .unwrap();
+    let stdio_text = stdio_metrics.render_prometheus();
+    assert!(stdio_text.contains("dacrel_mcp_client_initializes_total{client=\"claude_code\"} 1"));
+    assert!(stdio_text.contains(
+        "dacrel_mcp_jsonrpc_requests_total{method=\"tools/call\",tool=\"unknown\",outcome=\"rpc_error\"} 1"
+    ));
+    assert!(!stdio_text.contains("Claude Code"));
+    assert!(!stdio_text.contains("2.0.0"));
+    assert!(!stdio_text.contains("nonexistent_private_tool"));
+}
+
+#[tokio::test]
 async fn health_livez_and_readyz_probe_upstream_and_never_leak_api_url() {
     let (api_url, mock_state) = start_mock_api().await;
     let mcp_url = start_mcp_http_server(
