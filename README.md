@@ -206,6 +206,7 @@ cargo build --release --features otlp
 | `POST` / `OPTIONS` / `GET` / `DELETE /mcp` | Streamable HTTP MCP endpoint (`2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`). Forwards caller `Authorization: Bearer <token>`. |
 | `GET /.well-known/mcp/server-card.json` | Public zero-auth MCP discovery card (alias: `/.well-known/mcp.json`). |
 | `GET /.well-known/oauth-protected-resource` | RFC 9728 OAuth 2.1 Protected Resource Metadata. |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 OAuth 2.1 Authorization Server Metadata fallback (MCP 2025-03-26 compatibility). |
 | `GET /livez`, `/readyz`, `/health` | Liveness and upstream readiness probes. |
 | `GET /metrics` | Prometheus metrics (`DACREL_METRICS_TOKEN` or direct loopback only). |
 

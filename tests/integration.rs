@@ -2201,7 +2201,7 @@ async fn streamable_http_oauth_metadata_challenge_and_token_forwarding() {
         .unwrap();
     assert_eq!(
         www_auth,
-        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\""
+        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\", scope=\"mcp search lookup graph\""
     );
 
     // Non-Bearer auth is also rejected with 401
@@ -2363,6 +2363,13 @@ async fn http_without_oauth_issuer_returns_404_metadata_and_realm_challenge() {
         .await
         .unwrap();
     assert_eq!(meta.status(), StatusCode::NOT_FOUND);
+
+    let as_meta = http
+        .get(format!("{mcp_url}/.well-known/oauth-authorization-server"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(as_meta.status(), StatusCode::NOT_FOUND);
 
     let unauth = http
         .post(format!("{mcp_url}/mcp"))
@@ -3294,7 +3301,7 @@ async fn http_upstream_401_propagates_http_401_and_www_authenticate_for_oauth_re
             .unwrap()
             .to_str()
             .unwrap(),
-        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\""
+        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\", scope=\"mcp search lookup graph\""
     );
     assert_eq!(
         tool_401
@@ -3329,7 +3336,7 @@ async fn http_upstream_401_propagates_http_401_and_www_authenticate_for_oauth_re
             .unwrap()
             .to_str()
             .unwrap(),
-        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\""
+        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\", scope=\"mcp search lookup graph\""
     );
 }
 
@@ -3687,7 +3694,7 @@ async fn public_url_strips_trailing_mcp_and_loopback_origin_blocks_dns_rebinding
             .unwrap()
             .to_str()
             .unwrap(),
-        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\""
+        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\", scope=\"mcp search lookup graph\""
     );
 
     // DNS-rebinding & production Origin validation: on loopback bind WITH public_url set
@@ -9517,6 +9524,7 @@ async fn bm06_mcp_headers_enforce_no_store_vary_origin_and_no_wildcard_acao() {
     // 6. Public /.well-known/* discovery endpoints still emit ACAO: *
     for path in [
         "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-authorization-server",
         "/.well-known/mcp/server-card.json",
     ] {
         let resp = http.get(format!("{mcp_url}{path}")).send().await.unwrap();
@@ -10944,4 +10952,93 @@ async fn cjue_cjeu_aliases_normalize_to_eurlex_while_restricted_stay_rejected() 
         let msg = err_resp["result"]["content"][0]["text"].as_str().unwrap();
         assert!(msg.contains("HTTP 403") && msg.contains(restricted), "{msg}");
     }
+}
+
+#[tokio::test]
+async fn http_oauth_authorization_server_fallback_and_www_authenticate_scope() {
+    let (api_url, _mock_state) = start_mock_api().await;
+    let mcp_url = start_mcp_http_server(
+        &api_url,
+        Some("https://dacrel.com/"),
+        Some("https://mcp.dacrel.com"),
+    )
+    .await;
+    let http = reqwest::Client::new();
+
+    // 1. PRM (MCP 2025-06-18+) and AS fallback (MCP 2025-03-26) remain mutually coherent
+    let prm: Value = http
+        .get(format!("{mcp_url}/.well-known/oauth-protected-resource"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    for path in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/oauth-authorization-server/mcp",
+    ] {
+        let resp = http
+            .get(format!("{mcp_url}{path}"))
+            .header("X-Forwarded-Host", "evil.attacker.example")
+            .header("X-Forwarded-Proto", "http")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+        assert_eq!(
+            resp.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*"),
+            "path={path}"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("cache-control")
+                .and_then(|v| v.to_str().ok()),
+            Some("public, max-age=300"),
+            "path={path}"
+        );
+        let as_meta: Value = resp.json().await.unwrap();
+        assert_eq!(
+            as_meta,
+            json!({
+                "issuer": "https://dacrel.com",
+                "authorization_endpoint": "https://dacrel.com/oauth/authorize",
+                "token_endpoint": "https://dacrel.com/oauth/token",
+                "registration_endpoint": "https://dacrel.com/oauth/register",
+                "revocation_endpoint": "https://dacrel.com/oauth/revoke",
+                "response_types_supported": ["code"],
+                "grant_types_supported": ["authorization_code", "refresh_token"],
+                "code_challenge_methods_supported": ["S256"],
+                "token_endpoint_auth_methods_supported": ["none"],
+                "scopes_supported": ["mcp", "search", "lookup", "graph"]
+            }),
+            "path={path}"
+        );
+        // Cross-endpoint parity: PRM authorization_servers[0] == AS issuer, identical scopes_supported
+        assert_eq!(prm["authorization_servers"][0], as_meta["issuer"]);
+        assert_eq!(prm["scopes_supported"], as_meta["scopes_supported"]);
+    }
+
+    // 2. Unauthenticated POST /mcp advertises both resource_metadata and scope
+    let unauth = http
+        .post(format!("{mcp_url}/mcp"))
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let www_auth = unauth
+        .headers()
+        .get("www-authenticate")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        www_auth,
+        "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\", scope=\"mcp search lookup graph\""
+    );
 }

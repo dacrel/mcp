@@ -51,6 +51,11 @@ const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const REQUEST_ID_HEADER: &str = "x-request-id";
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Supported OAuth 2.1 scopes advertised in protected-resource metadata,
+/// authorization-server metadata, and `WWW-Authenticate` challenges.
+/// Kept in parity with `gateway/src/auth/oauth.rs` (`ALLOWED_SCOPES`).
+const OAUTH_SCOPES_SUPPORTED: [&str; 4] = ["mcp", "search", "lookup", "graph"];
+const OAUTH_WWW_AUTHENTICATE_SCOPE: &str = "mcp search lookup graph";
 
 /// Extracts `Option<SocketAddr>` from Axum's `ConnectInfo<SocketAddr>` extension
 /// without failing when unit tests invoke the router directly via `ServiceExt::oneshot`.
@@ -272,6 +277,14 @@ pub fn build_router_with_options(
         .route(
             "/.well-known/oauth-protected-resource/mcp",
             get(oauth_protected_resource_handler).options(well_known_cors_preflight_handler),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(oauth_authorization_server_handler).options(well_known_cors_preflight_handler),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server/mcp",
+            get(oauth_authorization_server_handler).options(well_known_cors_preflight_handler),
         )
         .route(
             "/.well-known/mcp/server-card.json",
@@ -605,7 +618,7 @@ async fn oauth_protected_resource_handler(
         "resource": format!("{base_url}/mcp"),
         "authorization_servers": [issuer],
         "bearer_methods_supported": ["header"],
-        "scopes_supported": ["mcp", "search", "lookup", "graph"]
+        "scopes_supported": OAUTH_SCOPES_SUPPORTED
     });
 
     let mut resp = json_response(StatusCode::OK, &metadata);
@@ -613,6 +626,51 @@ async fn oauth_protected_resource_handler(
         CACHE_CONTROL,
         metadata_cache_control(&state),
     );
+    attach_request_id(resp.headers_mut(), &request_id);
+    add_public_cors_headers(resp.headers_mut());
+    resp
+}
+
+/// `GET /.well-known/oauth-authorization-server` (RFC 8414) compatibility fallback for
+/// MCP 2025-03-26 clients that probe `<mcp-origin>/.well-known/oauth-authorization-server`
+/// directly instead of following RFC 9728 `/.well-known/oauth-protected-resource`.
+///
+/// Advertises the configured authorization server (`oauth_issuer`) with exact field parity
+/// against `gateway/src/auth/oauth.rs::well_known_authorization_server`, and fails closed
+/// with `404 Not Found` when `oauth_issuer` is unset.
+async fn oauth_authorization_server_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Response {
+    let request_id = resolve_request_id(&headers);
+    let Some(ref issuer) = state.oauth_issuer else {
+        let mut resp = json_error_response(
+            StatusCode::NOT_FOUND,
+            "oauth_not_configured",
+            "OAuth authorization server metadata is not enabled on this server.",
+            &request_id,
+            false,
+        );
+        add_public_cors_headers(resp.headers_mut());
+        return resp;
+    };
+
+    let metadata = json!({
+        "issuer": issuer,
+        "authorization_endpoint": format!("{issuer}/oauth/authorize"),
+        "token_endpoint": format!("{issuer}/oauth/token"),
+        "registration_endpoint": format!("{issuer}/oauth/register"),
+        "revocation_endpoint": format!("{issuer}/oauth/revoke"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": OAUTH_SCOPES_SUPPORTED
+    });
+
+    let mut resp = json_response(StatusCode::OK, &metadata);
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, metadata_cache_control(&state));
     attach_request_id(resp.headers_mut(), &request_id);
     add_public_cors_headers(resp.headers_mut());
     resp
@@ -1518,7 +1576,9 @@ fn unauthorized_response(
 ) -> Response {
     let www_auth = match (&state.oauth_issuer, derive_public_base_url(state, headers)) {
         (Some(_), Some(base)) => {
-            format!("Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\"")
+            format!(
+                "Bearer resource_metadata=\"{base}/.well-known/oauth-protected-resource\", scope=\"{OAUTH_WWW_AUTHENTICATE_SCOPE}\""
+            )
         }
         _ => format!("Bearer realm=\"{SERVER_NAME}\""),
     };
@@ -2794,6 +2854,8 @@ mod tests {
         for path in [
             "/.well-known/oauth-protected-resource",
             "/.well-known/oauth-protected-resource/mcp",
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
             "/.well-known/mcp/server-card.json",
             "/.well-known/mcp.json",
         ] {
@@ -2825,6 +2887,116 @@ mod tests {
                 );
                 assert!(resp.headers().contains_key(REQUEST_ID_HEADER));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn oauth_authorization_server_fallback_parity_and_fail_closed() {
+        use axum::http::Request;
+        use tower::ServiceExt as _;
+
+        // Single-source scope invariant between metadata array and WWW-Authenticate header
+        assert_eq!(
+            OAUTH_SCOPES_SUPPORTED.join(" "),
+            OAUTH_WWW_AUTHENTICATE_SCOPE
+        );
+
+        // Trailing slash on oauth_issuer must normalize cleanly (never double slashes)
+        let app = test_router(Some("https://mcp.dacrel.com"), Some("https://dacrel.com/"));
+
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .header(HOST, "evil.attacker.example")
+                        .header("x-forwarded-host", "spoofed.attacker.example")
+                        .header("x-forwarded-proto", "http")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+            assert_eq!(
+                resp.headers()
+                    .get(CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=300"),
+                "path={path}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .and_then(|v| v.to_str().ok()),
+                Some("*"),
+                "path={path}"
+            );
+
+            let body = read_json_body(resp).await;
+            assert_eq!(
+                body,
+                json!({
+                    "issuer": "https://dacrel.com",
+                    "authorization_endpoint": "https://dacrel.com/oauth/authorize",
+                    "token_endpoint": "https://dacrel.com/oauth/token",
+                    "registration_endpoint": "https://dacrel.com/oauth/register",
+                    "revocation_endpoint": "https://dacrel.com/oauth/revoke",
+                    "response_types_supported": ["code"],
+                    "grant_types_supported": ["authorization_code", "refresh_token"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "token_endpoint_auth_methods_supported": ["none"],
+                    "scopes_supported": ["mcp", "search", "lookup", "graph"]
+                }),
+                "path={path}"
+            );
+        }
+
+        // Unset public_url uses private, no-store cache-control
+        let no_pub_app = test_router(None, Some("https://dacrel.com"));
+        let resp = no_pub_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/.well-known/oauth-authorization-server")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+
+        // Fail closed with 404 when oauth_issuer is unset
+        let no_oauth_app = test_router(Some("https://mcp.dacrel.com"), None);
+        for path in [
+            "/.well-known/oauth-authorization-server",
+            "/.well-known/oauth-authorization-server/mcp",
+        ] {
+            let resp = no_oauth_app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri(path)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path={path}");
+            let body = read_json_body(resp).await;
+            assert_eq!(body["error"]["code"], "oauth_not_configured");
         }
     }
 
