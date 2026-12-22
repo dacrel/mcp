@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "dacrel": {
+      "type": "http",
+      "url": "https://mcp.dacrel.com/mcp"
+    }
+  }
+}

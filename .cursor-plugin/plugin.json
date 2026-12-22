@@ -1,0 +1,27 @@
+{
+  "name": "dacrel",
+  "displayName": "Dacrel — Légifrance, BOFiP & French/EU Law",
+  "version": "0.1.2",
+  "description": "Official French & EU legal research, point-in-time statutes, deterministic brief citation verification, and statutory redlines across 35 open-data corpora (Légifrance, BOFiP, KALI, ACCO, Cour de cassation, Conseil d'État, CNIL, EUR-Lex, CONVFISC, ANQ/SEQ). Exposes 10 MCP tools over OAuth 2.1 and 3 workflow skills.",
+  "author": {
+    "name": "Dacrel",
+    "url": "https://dacrel.com"
+  },
+  "homepage": "https://dacrel.com/en/docs",
+  "repository": "https://github.com/dacrel/mcp",
+  "license": "MIT",
+  "keywords": [
+    "legifrance",
+    "bofip",
+    "kali",
+    "french-law",
+    "droit-francais",
+    "eu-law",
+    "eur-lex",
+    "citation-verification",
+    "legal-research",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}
