@@ -24,7 +24,9 @@ use crate::mcp::resources::{
     read_resource,
 };
 use crate::mcp::tools::{ToolDispatchError, cached_tools_list_json, execute_tool};
-use crate::metrics::{JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, Metrics, ToolMetric};
+use crate::metrics::{
+    JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, McpClientKind, Metrics, ToolMetric,
+};
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
@@ -784,6 +786,13 @@ impl McpServer {
                         );
                     }
                 };
+                let client_name = req
+                    .params
+                    .get("clientInfo")
+                    .and_then(|ci| ci.get("name"))
+                    .and_then(Value::as_str);
+                let client_kind = McpClientKind::from_client_name(client_name);
+                self.metrics.record_client_initialize(client_kind);
                 let negotiated = negotiate_protocol_version(requested_version);
                 let mut out =
                     self.ok_static_output(method_metric, id, cached_initialize_json(negotiated));

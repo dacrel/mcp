@@ -351,6 +351,122 @@ impl ShedReason {
     }
 }
 
+/// Closed, zero-PII classification of MCP `initialize` client names (`params.clientInfo.name`).
+/// Raw client names and versions are never stored, logged, or emitted in Prometheus labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpClientKind {
+    ClaudeDesktop = 0,
+    ClaudeCode = 1,
+    ClaudeAi = 2,
+    Cursor = 3,
+    ChatGpt = 4,
+    Mistral = 5,
+    Windsurf = 6,
+    VsCode = 7,
+    Zed = 8,
+    Codex = 9,
+    Inspector = 10,
+    Other = 11,
+    Unknown = 12,
+}
+
+impl McpClientKind {
+    pub const ALL: [Self; 13] = [
+        Self::ClaudeDesktop,
+        Self::ClaudeCode,
+        Self::ClaudeAi,
+        Self::Cursor,
+        Self::ChatGpt,
+        Self::Mistral,
+        Self::Windsurf,
+        Self::VsCode,
+        Self::Zed,
+        Self::Codex,
+        Self::Inspector,
+        Self::Other,
+        Self::Unknown,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "claude_desktop",
+            Self::ClaudeCode => "claude_code",
+            Self::ClaudeAi => "claude_ai",
+            Self::Cursor => "cursor",
+            Self::ChatGpt => "chatgpt",
+            Self::Mistral => "mistral",
+            Self::Windsurf => "windsurf",
+            Self::VsCode => "vscode",
+            Self::Zed => "zed",
+            Self::Codex => "codex",
+            Self::Inspector => "inspector",
+            Self::Other => "other",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Classify an optional `params.clientInfo.name` value into a closed, zero-PII bucket.
+    /// `None`, empty, or whitespace-only values map to [`Self::Unknown`]; unrecognized values
+    /// map to [`Self::Other`]. Raw input is never retained.
+    pub fn from_client_name(name: Option<&str>) -> Self {
+        let Some(trimmed) = name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Unknown;
+        };
+        let s = trimmed.to_ascii_lowercase();
+
+        if s.contains("claude-code")
+            || s.contains("claude_code")
+            || s.contains("claude code")
+            || s.contains("claudecode")
+        {
+            Self::ClaudeCode
+        } else if s.contains("claude-desktop")
+            || s.contains("claude_desktop")
+            || s.contains("claude desktop")
+            || s.contains("claudedesktop")
+        {
+            Self::ClaudeDesktop
+        } else if s == "claude"
+            || s.contains("claude.ai")
+            || s.contains("claude-ai")
+            || s.contains("claude_ai")
+            || s.contains("claude ai")
+            || s.contains("claudeai")
+        {
+            Self::ClaudeAi
+        } else if s.contains("cursor") {
+            Self::Cursor
+        } else if s.contains("chatgpt")
+            || s.contains("chat-gpt")
+            || s.contains("chat_gpt")
+            || s.contains("chat gpt")
+        {
+            Self::ChatGpt
+        } else if s.contains("mistral") {
+            Self::Mistral
+        } else if s.contains("windsurf") {
+            Self::Windsurf
+        } else if s.contains("vscode")
+            || s.contains("vs-code")
+            || s.contains("vs_code")
+            || s.contains("vs code")
+            || s.contains("visual studio code")
+        {
+            Self::VsCode
+        } else if s.split(|c: char| !c.is_ascii_alphanumeric()).any(|t| t == "zed") {
+            // Token-match "zed" so substrings like "authorized", "customized", or
+            // "personalized" are not misclassified as the Zed editor.
+            Self::Zed
+        } else if s.contains("codex") {
+            Self::Codex
+        } else if s.contains("inspector") {
+            Self::Inspector
+        } else {
+            Self::Other
+        }
+    }
+}
+
 const NUM_RPC_METHODS: usize = JsonRpcMethod::ALL.len();
 const NUM_TOOLS: usize = ToolMetric::ALL.len();
 const NUM_RPC_OUTCOMES: usize = JsonRpcOutcome::ALL.len();
@@ -412,6 +528,7 @@ pub struct Metrics {
     upstream_latencies: [LatencyHistogram; NUM_UPSTREAM_ENDPOINTS],
     auth_401: [AtomicU64; Auth401Reason::ALL.len()],
     shed_total: [AtomicU64; ShedReason::ALL.len()],
+    client_initializes: [AtomicU64; McpClientKind::ALL.len()],
     inflight_requests: AtomicU64,
     start_instant: Instant,
     start_time_unix_secs: f64,
@@ -471,6 +588,7 @@ impl Metrics {
             upstream_latencies: std::array::from_fn(|_| LatencyHistogram::new()),
             auth_401: std::array::from_fn(|_| AtomicU64::new(0)),
             shed_total: std::array::from_fn(|_| AtomicU64::new(0)),
+            client_initializes: std::array::from_fn(|_| AtomicU64::new(0)),
             inflight_requests: AtomicU64::new(0),
             start_instant: Instant::now(),
             start_time_unix_secs,
@@ -542,6 +660,10 @@ impl Metrics {
 
     pub fn record_shed(&self, reason: ShedReason) {
         self.shed_total[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_client_initialize(&self, client: McpClientKind) {
+        self.client_initializes[client as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_inflight(&self) {
@@ -682,6 +804,20 @@ impl Metrics {
             );
         }
 
+        out.push_str("# HELP dacrel_mcp_client_initializes_total Total MCP initialize handshakes by classified client kind.\n");
+        out.push_str("# TYPE dacrel_mcp_client_initializes_total counter\n");
+        for client in McpClientKind::ALL {
+            let count = self.client_initializes[client as usize].load(Ordering::Relaxed);
+            if count > 0 {
+                let _ = writeln!(
+                    out,
+                    "dacrel_mcp_client_initializes_total{{client=\"{}\"}} {}",
+                    client.as_str(),
+                    count
+                );
+            }
+        }
+
         out.push_str("# HELP dacrel_mcp_inflight_requests Current number of in-flight HTTP /mcp requests.\n");
         out.push_str("# TYPE dacrel_mcp_inflight_requests gauge\n");
         let _ = writeln!(
@@ -783,5 +919,86 @@ mod tests {
         assert!(text.contains("dacrel_mcp_inflight_requests 0"));
         assert!(text.contains("process_start_time_seconds "));
         assert!(text.contains("dacrel_mcp_build_info{version="));
+    }
+
+    #[test]
+    fn mcp_client_kind_classifies_known_clients_and_never_emits_pii() {
+        for (idx, kind) in McpClientKind::ALL.iter().enumerate() {
+            assert_eq!(*kind as usize, idx, "McpClientKind::ALL order mismatch");
+        }
+
+        let cases = [
+            (Some("claude-code"), McpClientKind::ClaudeCode),
+            (Some("Claude Code/1.2.3"), McpClientKind::ClaudeCode),
+            (Some("Claude Desktop"), McpClientKind::ClaudeDesktop),
+            (Some("claude-desktop/0.8"), McpClientKind::ClaudeDesktop),
+            (Some("claude.ai"), McpClientKind::ClaudeAi),
+            (Some("claude-ai"), McpClientKind::ClaudeAi),
+            (Some("Claude"), McpClientKind::ClaudeAi),
+            (Some("cursor"), McpClientKind::Cursor),
+            (Some("Cursor/0.45"), McpClientKind::Cursor),
+            (Some("chatgpt"), McpClientKind::ChatGpt),
+            (Some("ChatGPT"), McpClientKind::ChatGpt),
+            (Some("mistral"), McpClientKind::Mistral),
+            (Some("Mistral Le Chat"), McpClientKind::Mistral),
+            (Some("windsurf"), McpClientKind::Windsurf),
+            (Some("vscode"), McpClientKind::VsCode),
+            (Some("Visual Studio Code"), McpClientKind::VsCode),
+            (Some("vs-code-mcp"), McpClientKind::VsCode),
+            (Some("zed"), McpClientKind::Zed),
+            (Some("Zed Editor"), McpClientKind::Zed),
+            (Some("dev.zed.editor"), McpClientKind::Zed),
+            (Some("codex"), McpClientKind::Codex),
+            (Some("openai-codex-cli"), McpClientKind::Codex),
+            (Some("inspector"), McpClientKind::Inspector),
+            (Some("@modelcontextprotocol/inspector"), McpClientKind::Inspector),
+            // Substring false-positive guard for "zed"
+            (Some("authorized-corp"), McpClientKind::Other),
+            (Some("customized-client"), McpClientKind::Other),
+            (Some("personalized alice@example.com"), McpClientKind::Other),
+            (Some("Acme Corp alice@example.com/1.2"), McpClientKind::Other),
+            (Some("   "), McpClientKind::Unknown),
+            (Some(""), McpClientKind::Unknown),
+            (None, McpClientKind::Unknown),
+        ];
+
+        let metrics = Metrics::new();
+        for (raw, expected) in cases {
+            let classified = McpClientKind::from_client_name(raw);
+            assert_eq!(classified, expected, "unexpected class for {raw:?}");
+            metrics.record_client_initialize(classified);
+        }
+
+        let text = metrics.render_prometheus();
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"claude_code\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"claude_desktop\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"claude_ai\"} 3"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"cursor\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"chatgpt\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"mistral\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"windsurf\"} 1"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"vscode\"} 3"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"zed\"} 3"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"codex\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"inspector\"} 2"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"other\"} 4"));
+        assert!(text.contains("dacrel_mcp_client_initializes_total{client=\"unknown\"} 3"));
+
+        for forbidden in [
+            "Acme Corp",
+            "alice@example.com",
+            "authorized-corp",
+            "customized-client",
+            "personalized",
+            "Claude Desktop",
+            "claude.ai",
+            "Visual Studio Code",
+            "modelcontextprotocol",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "Prometheus output leaked raw client string {forbidden:?}"
+            );
+        }
     }
 }
