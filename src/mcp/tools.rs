@@ -2,11 +2,11 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tracing::Instrument as _;
 
 use crate::api_client::{
-    ApiClient, ApiError, BatchLookupRequest, DiffRequest, FeedbackRequest, GraphRequest,
+    ApiClient, ApiError, BatchLookupRequest, CitedClaim, DiffRequest, FeedbackRequest, GraphRequest,
     InForceRequest, LookupOutcome, LookupRequest, ResponseMetadata, SearchRequest, VerifyRequest,
 };
 use crate::metrics::ToolMetric;
@@ -458,7 +458,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "verify_citations",
             "title": "Verify Legal Citations",
-            "description": "Batch cite-check 1 to 50 French/EU legal citations or extract and verify citations from raw draft text in one call. Detects valid_in_force, abrogated, superseded, not_yet_in_force, wrong_code, metadata_mismatch, not_found, and ambiguous citations with official URLs, excerpts, caution_note warnings (e.g. reassigned article numbers), and suggested fixes.",
+            "description": "Batch cite-check 1 to 50 French/EU legal citations or extract and verify citations from raw draft text in one call. Detects valid_in_force, abrogated, superseded, not_yet_in_force, wrong_code, metadata_mismatch, not_found, and ambiguous citations with official URLs, excerpts, caution_note warnings (e.g. reassigned article numbers), and suggested fixes. Lists legal references in a draft that it could not check. Pass 'claims' to compare the figures and dates of each statement with the text it cites and get the passage; pass 'changed_since' to learn which cited articles changed since a date. A CLEAN verdict covers existence, validity and figures, never the legal meaning of a statement.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -468,13 +468,33 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "minItems": 1,
                         "maxItems": 50,
                         "items": { "type": "string", "minLength": 1, "maxLength": 512 },
-                        "description": "Ordered list of 1 to 50 legal citations or canonical doc_ids to verify. Provide either 'citations' OR 'text'."
+                        "description": "Ordered list of 1 to 50 legal citations or canonical doc_ids to verify. Provide exactly one of 'citations', 'text' or 'claims'."
+                    },
+                    "claims": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 50,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["citation", "claim"],
+                            "properties": {
+                                "citation": { "type": "string", "minLength": 1, "maxLength": 512, "description": "The source cited, down to the article for a statute." },
+                                "claim": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "The sentence that relies on it, e.g. 'Le consommateur a 14 jours pour se rétracter.'" }
+                            }
+                        },
+                        "description": "Statements to check against their source (1 to 50, in French). Each result carries claim_check: the closest passage of the source, and whether each duration, amount, percentage and date of the claim is in it. Provide exactly one of 'citations', 'text' or 'claims'."
+                    },
+                    "changed_since": {
+                        "type": "string",
+                        "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+                        "description": "Optional date in YYYY-MM-DD format. Each cited article then reports changes: changed, unchanged, created or repealed since that date, with the doc_ids to pass to diff_versions; not_tracked for whole statutes, EU acts and rulings."
                     },
                     "text": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 32768,
-                        "description": "Raw draft legal brief or memo text (up to 32 KiB) from which Dacrel will extract and verify citations automatically. Provide either 'citations' OR 'text'."
+                        "description": "Raw draft legal brief or memo text (up to 32 KiB) from which Dacrel will extract and verify citations automatically. Provide exactly one of 'citations', 'text' or 'claims'."
                     },
                     "as_of_date": {
                         "type": "string",
@@ -732,6 +752,8 @@ struct CheckInForceArgs {
 struct VerifyCitationsArgs {
     citations: Option<Vec<String>>,
     text: Option<String>,
+    claims: Option<Vec<CitedClaim>>,
+    changed_since: Option<String>,
     date: Option<String>,
     as_of_date: Option<String>,
     include_fate: Option<bool>,
@@ -975,7 +997,8 @@ async fn handle_search_law(
     };
 
     match client.search(bearer_token, request_id, &req).await {
-        Ok(resp) => {
+        Ok(mut resp) => {
+            compact_search_results(&mut resp.data, include_contents_flag);
             let text = format_search_response(
                 &req.query,
                 &resp.data,
@@ -1708,15 +1731,30 @@ async fn handle_verify_citations(
         ToolDispatchError::InvalidParams(format!("Invalid verify_citations arguments: {e}"))
     })?;
 
-    if args.citations.is_some() && args.text.is_some() {
+    let inputs = [args.citations.is_some(), args.text.is_some(), args.claims.is_some()];
+    if inputs.into_iter().filter(|given| *given).count() > 1 {
         return Err(ToolDispatchError::InvalidParams(
-            "verify_citations: provide either 'citations' or 'text', not both.".to_string(),
+            "verify_citations: provide either 'citations' or 'text', not both; 'claims' also goes alone.".to_string(),
         ));
     }
 
     let as_of_date = resolve_temporal_date_alias(args.date, args.as_of_date, "verify_citations")?;
+    if let Some(since) = &args.changed_since {
+        validate_iso_date_str(since, "verify_citations", "changed_since")
+            .map_err(ToolDispatchError::InvalidParams)?;
+    }
+    if let Some(claims) = &args.claims
+        && (claims.is_empty() || claims.len() > MAX_VERIFY_CITATIONS)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "verify_citations 'claims' must contain between 1 and {MAX_VERIFY_CITATIONS} entries, got {}.",
+            claims.len()
+        )));
+    }
 
     let (citations, text) = match (args.citations, args.text) {
+        // The gateway validates each claim.
+        (None, None) if args.claims.is_some() => (None, None),
         (Some(raw_list), None) => {
             if raw_list.is_empty() || raw_list.len() > MAX_VERIFY_CITATIONS {
                 return Err(ToolDispatchError::InvalidParams(format!(
@@ -1771,7 +1809,7 @@ async fn handle_verify_citations(
         }
         _ => {
             return Err(ToolDispatchError::InvalidParams(
-                "verify_citations: provide either 'citations' (1..=50 items) or 'text' (draft brief text).".to_string(),
+                "verify_citations: provide either 'citations' (1..=50 items), 'text' (draft brief text) or 'claims' (1..=50 items).".to_string(),
             ));
         }
     };
@@ -1780,6 +1818,8 @@ async fn handle_verify_citations(
         citations,
         text,
         as_of_date,
+        claims: args.claims,
+        changed_since: args.changed_since,
         include_fate: args.include_fate.filter(|&v| v),
     };
 
@@ -2258,6 +2298,31 @@ fn estimate_doc_body_len(doc: &Value) -> usize {
         })
         .map(str::len)
         .unwrap_or(0)
+}
+
+/// Validity end that the official data gives to texts with no planned end. (`2222-02-22` stays
+/// visible: it marks a repeal decided for a date not yet known.)
+fn is_open_end(date: &str) -> bool {
+    date.starts_with("2999-01-01")
+}
+
+/// Drop from each search hit what costs an agent tokens and tells it nothing: empty fields,
+/// the placeholder end date and, unless full texts were asked for, archive paths.
+fn compact_search_results(value: &mut Value, include_contents: bool) {
+    let hits = value.get_mut("results").and_then(Value::as_array_mut);
+    for hit in hits.into_iter().flatten().filter_map(Value::as_object_mut) {
+        if !include_contents {
+            hit.remove("provenance");
+        }
+        if str_field(hit, "date_end").is_some_and(is_open_end) {
+            hit.remove("date_end");
+        }
+        let visas = hit.get_mut("cited_authorities").and_then(Value::as_array_mut);
+        for visa in visas.into_iter().flatten().filter_map(Value::as_object_mut) {
+            visa.remove("source");
+        }
+        hit.retain(|_, field| !field.is_null() && field.as_str() != Some(""));
+    }
 }
 
 fn format_search_response(
@@ -2830,7 +2895,7 @@ fn format_canonical_document_with_limit(
     if let Some(date_start) = str_field(obj, "date_start") {
         let _ = writeln!(out, "date_start: {date_start}");
     }
-    if let Some(date_end) = str_field(obj, "date_end") {
+    if let Some(date_end) = str_field(obj, "date_end").filter(|end| !is_open_end(end)) {
         let _ = writeln!(out, "date_end: {date_end}");
     }
     if let Some(publication) = str_field(obj, "publication").or_else(|| str_field(obj, "pub_date"))
@@ -3713,6 +3778,68 @@ fn format_optional_text_field(
     }
 }
 
+fn str_items(obj: &Map<String, Value>, key: &str) -> Vec<String> {
+    let items = obj.get(key).and_then(Value::as_array);
+    items.into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn format_claim_check(out: &mut String, check: &Map<String, Value>) {
+    let status = str_field(check, "status").unwrap_or("unknown");
+    let meaning = match status {
+        "figures_match" => "every figure of the claim is in the passage; read it to confirm the meaning",
+        "figures_elsewhere" => "a figure of the claim is in the source, but not in the closest passage",
+        "figures_not_in_source" => "a figure of the claim is NOT in the source",
+        "bounds_conflict" => "the claim and the passage give opposite limits (minimum / maximum)",
+        "no_figures" => "nothing to compare automatically; read the passage",
+        "no_passage" => "no passage of the source resembles the claim",
+        "needs_article" => "NOT compared: cite a precise article",
+        _ => "see structuredContent",
+    };
+    let _ = writeln!(out, "   claim_check: {status} ({meaning})");
+    format_optional_text_field(out, check, "claim");
+    let figures = check.get("figures").and_then(Value::as_array);
+    for figure in figures.into_iter().flatten().filter_map(Value::as_object) {
+        if figure.get("in_passage").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let claimed = str_field(figure, "claimed").unwrap_or("?");
+        let says = str_items(figure, "passage_says");
+        let _ = write!(out, "   mismatch: the claim says {claimed}");
+        if !says.is_empty() {
+            let _ = write!(out, ", the passage says {}", says.join(", "));
+        }
+        out.push('\n');
+    }
+    for (key, label) in [
+        ("claim_adds", "wording only in the claim"),
+        ("claim_omits", "wording only in the passage"),
+    ] {
+        let found = str_items(check, key);
+        if !found.is_empty() {
+            let _ = writeln!(out, "   {label}: {}", found.join(", "));
+        }
+    }
+    format_optional_text_field(out, check, "passage");
+}
+
+fn format_citation_changes(out: &mut String, changes: &Map<String, Value>) {
+    let status = str_field(changes, "status").unwrap_or("unknown");
+    let since = str_field(changes, "since").unwrap_or("?");
+    let _ = write!(out, "   changes since {since}: {status}");
+    if let Some(previous) = str_field(changes, "previous_doc_id") {
+        let _ = write!(out, " | version then: {previous}");
+    }
+    for (key, label) in [("new_versions", "new"), ("upcoming_versions", "upcoming")] {
+        let versions = changes.get(key).and_then(Value::as_array);
+        for version in versions.into_iter().flatten().filter_map(Value::as_object) {
+            let doc_id = str_field(version, "doc_id").unwrap_or("?");
+            let from = str_field(version, "valid_from").unwrap_or("?");
+            let _ = write!(out, " | {label}: {doc_id} from {from}");
+        }
+    }
+    out.push('\n');
+}
+
 fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
     let results = value.get("results").and_then(Value::as_array);
     let count = results.map(|r| r.len()).unwrap_or(0);
@@ -3749,12 +3876,14 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                 item.get("status").and_then(Value::as_str) == Some("metadata_mismatch")
             })
         });
+        let count_of = |key: &str| sum.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let (unread, unsupported) = (count_of("unread"), count_of("claims_unsupported"));
         if total == 0 {
             out.push_str(
                 "Verdict: NO CITATIONS FOUND (0 citations extracted; nothing verified)\n",
             );
         } else if let Some(clean) = sum.get("clean").and_then(Value::as_bool) {
-            if clean && meta_mismatch == 0 && !item_has_meta_mismatch {
+            if clean && meta_mismatch == 0 && !item_has_meta_mismatch && unread == 0 && unsupported == 0 {
                 out.push_str("Verdict: CLEAN (all citations valid and in force)\n");
             } else {
                 let valid = sum
@@ -3769,7 +3898,9 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                     .saturating_sub(valid)
                     .max(meta_mismatch)
                     .max(u64::from(item_has_meta_mismatch));
-                if status_issues == 0 && adverse > 0 {
+                if status_issues == 0 && adverse == 0 && unread + unsupported > 0 {
+                    out.push_str("Verdict: INCOMPLETE OR UNSUPPORTED (see below)\n");
+                } else if status_issues == 0 && adverse > 0 {
                     let _ = writeln!(
                         out,
                         "Verdict: FLAGGED ({adverse} adverse normative fate issue(s) detected)"
@@ -3810,6 +3941,13 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                 write_summary_metric(&mut out, key, n);
             }
         }
+        for key in ["unread", "claims_unsupported", "changed", "cautions"] {
+            if let Some(n) = sum.get(key).and_then(Value::as_u64)
+                && n > 0
+            {
+                write_summary_metric(&mut out, key, n);
+            }
+        }
         for key in ["fate_checked", "adverse_fate"] {
             if let Some(n) = sum.get(key).and_then(Value::as_u64) {
                 write_summary_metric(&mut out, key, n);
@@ -3823,6 +3961,20 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
         if wrote {
             out.push('\n');
         }
+    }
+    let unread: Vec<&str> = value
+        .get("unread_references")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !unread.is_empty() {
+        let _ = writeln!(
+            out,
+            "NOT CHECKED (legal references seen in the draft that this tool could not identify): {}",
+            unread.join(" ; ")
+        );
     }
 
     match results {
@@ -3909,6 +4061,12 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                     let _ = writeln!(out, "   suggested_citation: {sugg}");
                 }
                 format_optional_text_field(&mut out, obj, "caution_note");
+                if let Some(check) = obj.get("claim_check").and_then(Value::as_object) {
+                    format_claim_check(&mut out, check);
+                }
+                if let Some(changes) = obj.get("changes").and_then(Value::as_object) {
+                    format_citation_changes(&mut out, changes);
+                }
                 format_optional_text_field(&mut out, obj, "excerpt");
                 if obj.get("adverse_fate").and_then(Value::as_bool) == Some(true) {
                     out.push_str("   adverse_fate: true\n");
@@ -5137,6 +5295,66 @@ mod tests {
     }
 
     #[test]
+    fn search_hits_are_compacted_without_losing_what_a_citation_needs() {
+        let full = json!({ "results": [{
+            "doc_id": "LEGI:A", "source": "LEGI", "id": "A", "title": "Article 1", "state": "VIGUEUR",
+            "date_start": "2018-04-01", "date_end": "2999-01-01", "pub_date": null,
+            "official_url": "https://www.legifrance.gouv.fr/x", "attribution": "Source : DILA",
+            "provenance": { "archive": "a.tar.gz", "path": "p.xml" },
+            "cited_authorities": [{ "doc_id": "LEGI:B", "source": "LEGI", "title": "Article 2", "in_degree": 9 }]
+        }]});
+        let mut compact = full.clone();
+        compact_search_results(&mut compact, false);
+        assert_eq!(
+            compact["results"][0],
+            json!({
+                "doc_id": "LEGI:A", "source": "LEGI", "id": "A", "title": "Article 1", "state": "VIGUEUR",
+                "date_start": "2018-04-01", "official_url": "https://www.legifrance.gouv.fr/x",
+                "attribution": "Source : DILA",
+                "cited_authorities": [{ "doc_id": "LEGI:B", "title": "Article 2", "in_degree": 9 }]
+            })
+        );
+        let mut with_contents = full;
+        with_contents["results"][0]["date_end"] = json!("2020-01-01");
+        compact_search_results(&mut with_contents, true);
+        assert_eq!(with_contents["results"][0]["date_end"], "2020-01-01");
+        assert!(with_contents["results"][0]["provenance"].is_object());
+    }
+
+    #[test]
+    fn format_verify_shows_unread_references_claims_and_changes() {
+        let payload = json!({
+            "summary": { "total": 1, "valid_in_force": 1, "unread": 1, "claims_unsupported": 1, "changed": 1, "cautions": 0, "clean": false },
+            "unread_references": ["arrêté du 16 août 1984"],
+            "results": [{
+                "citation": "article L. 221-18 du code de la consommation",
+                "status": "valid_in_force",
+                "claim_check": {
+                    "claim": "Le consommateur a trente jours.",
+                    "status": "figures_not_in_source",
+                    "passage": "Le consommateur dispose d'un délai de quatorze jours",
+                    "figures": [{ "claimed": "trente jours", "in_passage": false, "in_source": false, "passage_says": ["quatorze jours"] }],
+                    "claim_omits": ["ouvrables"]
+                },
+                "changes": { "since": "2020-01-01", "status": "changed", "previous_doc_id": "LEGI:A", "new_versions": [{ "doc_id": "LEGI:B", "valid_from": "2022-05-28" }] }
+            }]
+        });
+        let text = format_verify_response(&payload, &ResponseMetadata::default());
+        for want in [
+            "Verdict: INCOMPLETE OR UNSUPPORTED",
+            "unread=1 | claims_unsupported=1 | changed=1",
+            "could not identify): arrêté du 16 août 1984",
+            "claim_check: figures_not_in_source",
+            "the claim says trente jours, the passage says quatorze jours",
+            "wording only in the passage: ouvrables",
+            "passage: Le consommateur dispose d'un délai de quatorze jours",
+            "changes since 2020-01-01: changed | version then: LEGI:A | new: LEGI:B from 2022-05-28",
+        ] {
+            assert!(text.contains(want), "missing {want:?} in {text}");
+        }
+    }
+
+    #[test]
     fn format_verify_surfaces_metadata_mismatch_caution_note_and_excerpt_distinctly() {
         // 1. Tool schema description advertises metadata_mismatch, caution_note, and excerpt.
         let tools = list_tool_definitions();
@@ -5476,10 +5694,30 @@ mod tests {
             citations: Some(vec!["art. 1240 C. civ.".to_string()]),
             text: None,
             as_of_date: None,
+            claims: None,
+            changed_since: None,
             include_fate: None,
         };
         let v_default_json = serde_json::to_value(&verify_default).unwrap();
         assert!(v_default_json.get("include_fate").is_none());
+
+        assert!(v_default_json.get("claims").is_none() && v_default_json.get("changed_since").is_none());
+        let verify_claims = VerifyRequest {
+            citations: None,
+            claims: Some(vec![CitedClaim {
+                citation: "article 1240 du code civil".to_string(),
+                claim: "La faute oblige à réparer.".to_string(),
+            }]),
+            changed_since: Some("2020-01-01".to_string()),
+            ..verify_default.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&verify_claims).unwrap(),
+            json!({
+                "claims": [{ "citation": "article 1240 du code civil", "claim": "La faute oblige à réparer." }],
+                "changed_since": "2020-01-01"
+            })
+        );
 
         let verify_with_fate = VerifyRequest {
             include_fate: Some(true),

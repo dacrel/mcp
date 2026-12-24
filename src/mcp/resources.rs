@@ -252,7 +252,9 @@ const GUIDE_MARKDOWN: &str = r#"# Dacrel French & EU Legal Retrieval Guide
 4. **Hydrate full texts (`get_documents_batch` / `get_document` / `dacrel://doc/{source}/{id}`)**:
    - Fetch up to 25 canonical records in one `get_documents_batch` call using `doc_id` (`SOURCE:ID`) or `source` + `id`.
 5. **Verify & redline (`verify_citations`, `check_in_force`, `diff_versions`)**:
-   - Cite-check 1..=50 citations or draft text in one `verify_citations` call.
+   - Cite-check 1..=50 citations or draft text in one `verify_citations` call; report its NOT CHECKED references to the user.
+   - Before asserting a deadline, amount, rate or date, pass `claims: [{citation, claim}]` and read the returned passage. `figures_match` confirms the figures, not the meaning.
+   - To refresh earlier work, pass its citations with `changed_since`, then `diff_versions` on what changed.
    - Check single-statute validity (`in_force`, `abrogated`, `superseded`, `superseded_by`) and version history with `check_in_force`. With `as_of_date`, `versions` hides later end dates and versions; `full_timeline` gives the history known today, so mention any later repeal, annulment or rewrite.
    - Redline reforms with `diff_versions` (`citation` + `date_from`/`date_to` or `doc_id_a` + `doc_id_b`).
 

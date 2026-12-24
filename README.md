@@ -161,7 +161,7 @@ Add a custom remote MCP connector pointing to `https://mcp.dacrel.com/mcp` and a
 | `get_documents_batch` | Fetch 1–25 canonical documents in one round-trip with per-item `ok`, `not_found`, `ambiguous`, or `error` status. |
 | `get_citations` | Traverse outgoing (`cites`) or incoming (`cited_by`) citations by `doc_id` or natural citation, with `sort_by` (`authority`/`recent`), `date_from`, `per_source_limit`, and optional `include_fate`. |
 | `check_in_force` | Verify whether a statute or `doc_id` is `in_force`, `abrogated`, `superseded`, `not_yet_in_force`, or `unknown` on an optional `as_of_date`, with version timeline (as seen on that date), `full_timeline` (complete history known today, when a date is given) and optional `include_fate`. |
-| `verify_citations` | Cite-check 1–50 citations or raw draft brief text (up to 32 KiB) in one call, flagging abrogations, supersessions, wrong codes, and missing citations with official URLs. |
+| `verify_citations` | Cite-check 1–50 citations or raw draft brief text (up to 32 KiB) in one call, flagging abrogations, supersessions, wrong codes, and missing citations with official URLs, and listing the references it could not check. `claims` compares the figures of each statement with the article it cites; `changed_since` reports which cited articles changed. |
 | `diff_versions` | Deterministic legal redline comparing a citation across `date_from`/`date_to` or two canonical `doc_id_a`/`doc_id_b` records. |
 | `list_sources` | List all 35 official corpora, publisher attributions, and document counts (0 credits). |
 | `get_account_balance` | Retrieve credit balance, live pricing, and 30-day usage summary (0 credits). |

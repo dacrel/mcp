@@ -196,7 +196,19 @@ pub struct VerifyRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub as_of_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claims: Option<Vec<CitedClaim>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_since: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_fate: Option<bool>,
+}
+
+/// A statement and the citation given in support of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CitedClaim {
+    pub citation: String,
+    pub claim: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
