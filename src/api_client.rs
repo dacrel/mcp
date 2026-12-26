@@ -544,7 +544,7 @@ fn format_retry_after_hint(retry_after: Option<&str>, fallback: &str) -> String 
 }
 
 /// Credits as sold on dacrel.com: 1 credit = 5,000 micro-credits. Exact, without trailing zeros.
-fn micro_as_credits(micro: i64) -> String {
+pub(crate) fn micro_as_credits(micro: i64) -> String {
     let sign = if micro < 0 { "-" } else { "" };
     let abs = micro.unsigned_abs();
     let text = format!("{sign}{}.{:04}", abs / 5_000, abs % 5_000 * 2);

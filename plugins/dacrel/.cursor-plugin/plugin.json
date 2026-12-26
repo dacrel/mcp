@@ -1,0 +1,27 @@
+{
+  "name": "dacrel",
+  "displayName": "Dacrel: French & EU law",
+  "version": "0.1.2",
+  "description": "Search French and EU law, read the official text in force on any date, and check legal citations before you rely on them. Covers 35 official sources, including Légifrance, BOFiP, Cour de cassation, Conseil d'État, CNIL and EUR-Lex. Sign-in required; 500 free credits to start.",
+  "author": {
+    "name": "Dacrel",
+    "url": "https://dacrel.com"
+  },
+  "homepage": "https://dacrel.com/en/docs",
+  "repository": "https://github.com/dacrel/mcp",
+  "license": "MIT",
+  "keywords": [
+    "legifrance",
+    "bofip",
+    "kali",
+    "french-law",
+    "droit-francais",
+    "eu-law",
+    "eur-lex",
+    "citation-verification",
+    "legal-research",
+    "mcp"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

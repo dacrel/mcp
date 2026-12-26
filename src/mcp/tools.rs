@@ -8,6 +8,7 @@ use tracing::Instrument as _;
 use crate::api_client::{
     ApiClient, ApiError, BatchLookupRequest, CitedClaim, DiffRequest, FeedbackRequest, GraphRequest,
     InForceRequest, LookupOutcome, LookupRequest, ResponseMetadata, SearchRequest, VerifyRequest,
+    micro_as_credits,
 };
 use crate::metrics::ToolMetric;
 
@@ -582,7 +583,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_account_balance",
             "title": "Get Account Balance",
-            "description": "Retrieve the authenticated Dacrel account's credit balance (in micro-credits), currency, pricing schedule, and 30-day usage summary.",
+            "description": "Retrieve the authenticated Dacrel account's credit balance, prices, and 30-day usage. Report amounts to the user in credits: 1 credit = 5,000 micro, the unit of every *_micro field.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -4338,17 +4339,10 @@ fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> St
         .and_then(Value::as_i64)
         .or(meta.balance_micro)
     {
-        if let Some(currency) = str_field(obj, "currency") {
-            let _ = writeln!(
-                out,
-                "Balance: {balance} micro-credits (currency: {currency})"
-            );
-        } else {
-            let _ = writeln!(out, "Balance: {balance} micro-credits");
-        }
+        let _ = writeln!(out, "Balance: {} credits", micro_as_credits(balance));
     }
 
-    append_sorted_object_section(&mut out, obj, "pricing", "Pricing (micro-credits)");
+    append_sorted_object_section(&mut out, obj, "pricing", "Prices");
     append_sorted_object_section(&mut out, obj, "usage_30d", "Usage (30d)");
 
     out
@@ -4367,8 +4361,19 @@ fn append_sorted_object_section(
         let mut keys: Vec<&String> = section.keys().collect();
         keys.sort();
         for key in keys {
+            // The conversion constant is not a price.
+            if key == "micro_per_unit" {
+                continue;
+            }
             if let Some(val) = section.get(key) {
-                let _ = writeln!(out, "- {key}: {val}");
+                match (key.strip_suffix("_micro"), val.as_i64()) {
+                    (Some(name), Some(micro)) => {
+                        let _ = writeln!(out, "- {name}: {} credits", micro_as_credits(micro));
+                    }
+                    _ => {
+                        let _ = writeln!(out, "- {key}: {val}");
+                    }
+                }
             }
         }
     }

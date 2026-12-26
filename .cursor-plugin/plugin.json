@@ -1,8 +1,8 @@
 {
   "name": "dacrel",
-  "displayName": "Dacrel — Légifrance, BOFiP & French/EU Law",
+  "displayName": "Dacrel: French & EU law",
   "version": "0.1.2",
-  "description": "Official French & EU legal research, point-in-time statutes, deterministic brief citation verification, and statutory redlines across 35 open-data corpora (Légifrance, BOFiP, KALI, ACCO, Cour de cassation, Conseil d'État, CNIL, EUR-Lex, CONVFISC, ANQ/SEQ). Exposes 10 MCP tools over OAuth 2.1 and 3 workflow skills.",
+  "description": "Search French and EU law, read the official text in force on any date, and check legal citations before you rely on them. Covers 35 official sources, including Légifrance, BOFiP, Cour de cassation, Conseil d'État, CNIL and EUR-Lex. Sign-in required; 500 free credits to start.",
   "author": {
     "name": "Dacrel",
     "url": "https://dacrel.com"

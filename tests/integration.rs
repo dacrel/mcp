@@ -1132,6 +1132,7 @@ async fn mock_account_balance(State(state): State<MockApiState>, headers: Header
             "balance_micro": 9998500,
             "currency": "eur",
             "pricing": {
+                "micro_per_unit": 1000000,
                 "search_fast_micro": 10000,
                 "search_hybrid_micro": 30000,
                 "lookup_micro": 5000,
@@ -1140,8 +1141,9 @@ async fn mock_account_balance(State(state): State<MockApiState>, headers: Header
                 "sources_micro": 0
             },
             "usage_30d": {
-                "requests": 42,
-                "credits_micro": 50000
+                "total_requests": 42,
+                "total_credits_micro": 50000,
+                "by_surface": { "mcp": 42 }
             }
         })),
     )
@@ -4124,10 +4126,13 @@ async fn account_balance_official_url_kind_headers_and_dataset_info_parity() {
         .unwrap();
     assert_eq!(bal_json["result"]["isError"], false);
     let bal_text = bal_json["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(bal_text.contains("9998500 micro-credits"));
-    assert!(bal_text.contains("eur"));
-    assert!(bal_text.contains("search_fast_micro: 10000"));
-    assert!(bal_text.contains("requests: 42"));
+    // Shown in credits (1 credit = 5,000 micro), the unit users buy.
+    assert!(bal_text.contains("Balance: 1999.7 credits"), "{bal_text}");
+    assert!(bal_text.contains("- search_fast: 2 credits"), "{bal_text}");
+    assert!(bal_text.contains("- search_hybrid: 6 credits"), "{bal_text}");
+    assert!(!bal_text.contains("micro"), "{bal_text}");
+    assert!(bal_text.contains("- total_requests: 42"), "{bal_text}");
+    assert!(bal_text.contains("- total_credits: 10 credits"), "{bal_text}");
     assert!(!bal_text.contains("Rate limit:"));
     assert_eq!(mock_state.last_request().unwrap().path, "/v1/account/balance");
 }
