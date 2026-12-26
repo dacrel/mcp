@@ -3053,8 +3053,11 @@ async fn diagnostics_surface_x_request_id_retry_after_and_402_balance_safely() {
     assert_eq!(pay_resp["result"]["isError"], true);
     let pay_text = pay_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(pay_text.contains("X-Request-Id: req_pay_402"));
-    assert!(pay_text.contains("2500"));
-    assert!(pay_text.contains("400"));
+    // 2500 and 400 micro-credits are shown in credits, the unit users buy.
+    assert!(pay_text.contains("needs 0.5 credits"));
+    assert!(pay_text.contains("has 0.08 left"));
+    assert!(!pay_text.contains("micro"));
+    assert!(pay_text.contains("https://dacrel.com/dashboard?tab=credits"));
     assert!(!pay_text.contains("depleted_token"));
 
     // 2. 429 with X-Request-Id ONLY in HTTP header (omitted from JSON body) + Retry-After

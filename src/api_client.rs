@@ -386,36 +386,25 @@ impl ApiError {
                 required_micro,
                 balance_micro,
             } => {
-                let mut out = format_error_details(
+                // Say it in credits, the unit users buy; keep the upstream text if amounts are missing.
+                let message = match (required_micro, balance_micro) {
+                    (Some(req), Some(bal)) => format!(
+                        "This request needs {} credits and the Dacrel account has {} left.",
+                        micro_as_credits(*req),
+                        micro_as_credits(*bal)
+                    ),
+                    _ => message.clone(),
+                };
+                format_error_details(
                     "Insufficient credits (HTTP 402)",
                     code.as_deref(),
-                    message,
+                    &message,
                     request_id.as_deref(),
                     None,
-                    None,
-                );
-                match (required_micro, balance_micro) {
-                    (Some(req), Some(bal)) => {
-                        out.push_str(&format!(
-                            "\nBalance details: required {req} micro-credits, current balance {bal} micro-credits."
-                        ));
-                    }
-                    (Some(req), None) => {
-                        out.push_str(&format!(
-                            "\nBalance details: required {req} micro-credits."
-                        ));
-                    }
-                    (None, Some(bal)) => {
-                        out.push_str(&format!(
-                            "\nBalance details: current balance {bal} micro-credits."
-                        ));
-                    }
-                    (None, None) => {}
-                }
-                out.push_str(
-                    "\nHint: Top up credits at https://dacrel.com/compte before retrying.",
-                );
-                out
+                    Some(
+                        "Retrying will fail until the account is topped up. Tell the user, in their language, that their Dacrel credits are too low to continue and that they can add more, without a subscription, at https://dacrel.com/dashboard?tab=credits",
+                    ),
+                )
             }
             ApiError::Forbidden {
                 code,
@@ -552,6 +541,14 @@ fn format_retry_after_hint(retry_after: Option<&str>, fallback: &str) -> String 
         Some(ra) => format!("Retry after {ra}."),
         None => fallback.to_string(),
     }
+}
+
+/// Credits as sold on dacrel.com: 1 credit = 5,000 micro-credits. Exact, without trailing zeros.
+fn micro_as_credits(micro: i64) -> String {
+    let sign = if micro < 0 { "-" } else { "" };
+    let abs = micro.unsigned_abs();
+    let text = format!("{sign}{}.{:04}", abs / 5_000, abs % 5_000 * 2);
+    text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 fn format_error_details(
@@ -2002,6 +1999,24 @@ fn map_error_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn micro_amounts_read_as_credits() {
+        for (micro, text) in [
+            (0, "0"),
+            (1, "0.0002"),
+            (400, "0.08"),
+            (10_000, "2"),
+            (30_000, "6"),
+            (50_000, "10"),
+            (2_500_000, "500"),
+            (-5_000, "-1"),
+            (-1, "-0.0002"),
+        ] {
+            assert_eq!(micro_as_credits(micro), text);
+        }
+        micro_as_credits(i64::MIN);
+        micro_as_credits(i64::MAX);
+    }
 
     #[test]
     fn retryable_status_excludes_504_gateway_timeout() {
