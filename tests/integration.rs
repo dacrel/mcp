@@ -4131,6 +4131,21 @@ async fn account_balance_official_url_kind_headers_and_dataset_info_parity() {
     assert!(bal_text.contains("- search_fast: 2 credits"), "{bal_text}");
     assert!(bal_text.contains("- search_hybrid: 6 credits"), "{bal_text}");
     assert!(!bal_text.contains("micro"), "{bal_text}");
+    let structured = &bal_json["result"]["structuredContent"];
+    assert_eq!(
+        structured["in_credits"],
+        json!({
+            "balance": "1999.7",
+            "search_fast": "2",
+            "search_hybrid": "6",
+            "lookup": "1",
+            "content_hydration_per_doc": "1",
+            "graph": "2",
+            "sources": "0",
+            "used_30d": "10"
+        })
+    );
+    assert_eq!(structured["balance_micro"], 9998500);
     assert!(bal_text.contains("- total_requests: 42"), "{bal_text}");
     assert!(bal_text.contains("- total_credits: 10 credits"), "{bal_text}");
     assert!(!bal_text.contains("Rate limit:"));

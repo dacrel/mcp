@@ -2003,7 +2003,9 @@ async fn handle_get_account_balance(
     match client.account_balance(bearer_token, request_id).await {
         Ok(resp) => {
             let text = format_account_balance_response(&resp.data, &resp.meta);
-            Ok(tool_ok(text, resp.data))
+            let mut data = resp.data;
+            add_credit_amounts(&mut data);
+            Ok(tool_ok(text, data))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -4346,6 +4348,29 @@ fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> St
     append_sorted_object_section(&mut out, obj, "usage_30d", "Usage (30d)");
 
     out
+}
+
+/// Some clients (Claude) show the model only structuredContent, so the credit amounts go there too.
+/// The `*_micro` fields stay unchanged.
+fn add_credit_amounts(data: &mut Value) {
+    let Some(obj) = data.as_object_mut() else {
+        return;
+    };
+    let mut credits = serde_json::Map::new();
+    if let Some(micro) = obj.get("balance_micro").and_then(Value::as_i64) {
+        credits.insert("balance".to_owned(), micro_as_credits(micro).into());
+    }
+    for section in ["pricing", "usage_30d"] {
+        for (key, val) in obj.get(section).and_then(Value::as_object).into_iter().flatten() {
+            if let (Some(name), Some(micro)) = (key.strip_suffix("_micro"), val.as_i64()) {
+                let name = if section == "usage_30d" { "used_30d" } else { name };
+                credits.insert(name.to_owned(), micro_as_credits(micro).into());
+            }
+        }
+    }
+    if !credits.is_empty() {
+        obj.insert("in_credits".to_owned(), credits.into());
+    }
 }
 
 fn append_sorted_object_section(
