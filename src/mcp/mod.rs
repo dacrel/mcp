@@ -4,8 +4,12 @@ pub mod resources;
 pub mod stdio;
 pub mod tools;
 
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -61,12 +65,163 @@ pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const JSONRPC_RESOURCE_NOT_FOUND: i64 = -32002;
 
+/// Low-credit heads-up thresholds in micro-credits (1 credit = 5,000 micro-credits).
+pub const LOW_CREDIT_THRESHOLD_MICRO: i64 = 500_000;
+pub const CRITICAL_CREDIT_THRESHOLD_MICRO: i64 = 100_000;
+const MAX_LOW_CREDIT_TRACKER_ENTRIES: usize = 4_096;
+const LOW_CREDIT_TRACKER_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+
+#[derive(Debug, Clone, Copy)]
+struct LowCreditEntry {
+    last_warned_band: u8,
+    last_seen: Instant,
+}
+
+/// Bounded, multi-tenant-safe tracker that emits a quiet low-credit note at most once per
+/// threshold crossing per `(bearer_token, session_id)` key without retaining raw credentials.
+#[derive(Debug)]
+struct LowCreditTracker {
+    h0: RandomState,
+    h1: RandomState,
+    entries: Mutex<HashMap<(u64, u64), LowCreditEntry>>,
+}
+
+impl LowCreditTracker {
+    fn new() -> Self {
+        Self {
+            h0: RandomState::new(),
+            h1: RandomState::new(),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn key_for(&self, bearer_token: Option<&str>, session_id: Option<&str>) -> (u64, u64) {
+        let token = bearer_token.map(str::trim).unwrap_or("");
+        let session = session_id.map(str::trim).unwrap_or("");
+        (
+            Self::hash_pair(&self.h0, token, session),
+            Self::hash_pair(&self.h1, token, session),
+        )
+    }
+
+    fn hash_pair(rs: &RandomState, token: &str, session: &str) -> u64 {
+        let mut hasher = rs.build_hasher();
+        hasher.write_usize(token.len());
+        hasher.write(token.as_bytes());
+        hasher.write_u8(0xff);
+        hasher.write_usize(session.len());
+        hasher.write(session.as_bytes());
+        hasher.finish()
+    }
+
+    fn band_for_balance(balance_micro: i64) -> u8 {
+        if balance_micro >= LOW_CREDIT_THRESHOLD_MICRO {
+            0
+        } else if balance_micro >= CRITICAL_CREDIT_THRESHOLD_MICRO {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn check_and_record(
+        &self,
+        bearer_token: Option<&str>,
+        session_id: Option<&str>,
+        balance_micro: i64,
+    ) -> Option<String> {
+        self.check_and_record_at(bearer_token, session_id, balance_micro, Instant::now())
+    }
+
+    fn check_and_record_at(
+        &self,
+        bearer_token: Option<&str>,
+        session_id: Option<&str>,
+        balance_micro: i64,
+        now: Instant,
+    ) -> Option<String> {
+        let key = self.key_for(bearer_token, session_id);
+        let band = Self::band_for_balance(balance_micro);
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+
+        let prev_band = match map.get(&key).copied() {
+            Some(entry) if now.saturating_duration_since(entry.last_seen) >= LOW_CREDIT_TRACKER_TTL => {
+                map.remove(&key);
+                0
+            }
+            Some(entry) => entry.last_warned_band,
+            None => 0,
+        };
+
+        if band == 0 {
+            map.remove(&key);
+            return None;
+        }
+
+        if band > prev_band {
+            if !map.contains_key(&key) && map.len() >= MAX_LOW_CREDIT_TRACKER_ENTRIES {
+                map.retain(|_, v| {
+                    now.saturating_duration_since(v.last_seen) < LOW_CREDIT_TRACKER_TTL
+                });
+                if map.len() >= MAX_LOW_CREDIT_TRACKER_ENTRIES
+                    && let Some(oldest_key) = map
+                        .iter()
+                        .min_by_key(|(_, v)| v.last_seen)
+                        .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+            map.insert(
+                key,
+                LowCreditEntry {
+                    last_warned_band: band,
+                    last_seen: now,
+                },
+            );
+            return Some(format_low_credit_note(balance_micro));
+        }
+
+        map.insert(
+            key,
+            LowCreditEntry {
+                last_warned_band: band,
+                last_seen: now,
+            },
+        );
+        None
+    }
+}
+
+fn format_low_credit_note(balance_micro: i64) -> String {
+    let credits = crate::api_client::micro_as_credits(balance_micro);
+    let unit = if credits == "1" { "credit" } else { "credits" };
+    format!(
+        "Note: Dacrel account balance is low ({credits} {unit} left). Briefly mention this to the user in their language alongside your answer; they can add credits without a subscription at https://dacrel.com/dashboard?tab=credits"
+    )
+}
+
+fn append_low_credit_note(text: &mut String, note: &str) {
+    if !text.is_empty() {
+        let trimmed_len = text.trim_end_matches('\n').len();
+        let trailing_newlines = text.len() - trimmed_len;
+        match trailing_newlines {
+            0 => text.push_str("\n\n"),
+            1 => text.push('\n'),
+            2 => {}
+            _ => text.truncate(trimmed_len + 2),
+        }
+    }
+    text.push_str(note);
+}
+
 #[derive(Debug, Clone)]
 pub struct McpServer {
     api: ApiClient,
     metrics: Arc<Metrics>,
     batch_semaphore: Arc<Semaphore>,
     max_batch_response_bytes: usize,
+    low_credit_tracker: Arc<LowCreditTracker>,
 }
 
 const STATIC_OK_PREFIX: &[u8] = br#"{"id":"#;
@@ -285,6 +440,7 @@ impl McpServer {
             metrics,
             batch_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_BATCH_ITEMS)),
             max_batch_response_bytes: MAX_JSONRPC_BATCH_RESPONSE_BYTES,
+            low_credit_tracker: Arc::new(LowCreditTracker::new()),
         }
     }
 
@@ -295,6 +451,7 @@ impl McpServer {
             metrics,
             batch_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_BATCH_ITEMS)),
             max_batch_response_bytes: MAX_JSONRPC_BATCH_RESPONSE_BYTES,
+            low_credit_tracker: Arc::new(LowCreditTracker::new()),
         }
     }
 
@@ -441,6 +598,19 @@ impl McpServer {
         bearer_token: Option<&str>,
         request_id: Option<&str>,
     ) -> SerializedDispatchOutput {
+        self.handle_payload_serialized_with_session(payload, bearer_token, request_id, None)
+            .await
+    }
+
+    /// Dispatch a parsed JSON-RPC 2.0 payload scoped to an optional validated `Mcp-Session-Id`
+    /// so per-session low-credit warnings stay isolated across sessions and bearer tokens.
+    pub async fn handle_payload_serialized_with_session(
+        &self,
+        payload: Value,
+        bearer_token: Option<&str>,
+        request_id: Option<&str>,
+        session_id: Option<&str>,
+    ) -> SerializedDispatchOutput {
         match payload {
             Value::Array(items) => {
                 if items.is_empty() {
@@ -471,7 +641,7 @@ impl McpServer {
                 let ordered_outputs: Vec<SerializedDispatchOutput> = if items.len() == 1 {
                     let item = items.into_iter().next().expect("non-empty batch");
                     let out = self
-                        .handle_single_message(item, bearer_token, request_id)
+                        .handle_single_message(item, bearer_token, request_id, session_id)
                         .await;
                     if let Some(ref resp) = out.response
                         && !out.upstream_unauthorized
@@ -510,6 +680,7 @@ impl McpServer {
                     let global_sem = Arc::clone(&self.batch_semaphore);
                     let batch_aborted = Arc::new(AtomicBool::new(false));
                     let token_owned: Option<Arc<str>> = bearer_token.map(Arc::from);
+                    let session_owned: Option<Arc<str>> = session_id.map(Arc::from);
                     let base_req_id: String = request_id
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
@@ -524,6 +695,7 @@ impl McpServer {
                         let global_sem = Arc::clone(&global_sem);
                         let batch_aborted = Arc::clone(&batch_aborted);
                         let token = token_owned.clone();
+                        let session = session_owned.clone();
                         let item_req_id = derive_batch_item_request_id(&base_req_id, idx);
                         let span = parent_span.clone();
                         join_set.spawn(
@@ -552,6 +724,7 @@ impl McpServer {
                                         item,
                                         token.as_deref(),
                                         Some(item_req_id.as_str()),
+                                        session.as_deref(),
                                     )
                                     .await;
                                 // Signal abort BEFORE dropping permits so no queued sibling task
@@ -696,7 +869,7 @@ impl McpServer {
                 }
             }
             single_value => {
-                self.handle_single_message(single_value, bearer_token, request_id)
+                self.handle_single_message(single_value, bearer_token, request_id, session_id)
                     .await
             }
         }
@@ -707,6 +880,7 @@ impl McpServer {
         raw: Value,
         bearer_token: Option<&str>,
         request_id: Option<&str>,
+        session_id: Option<&str>,
     ) -> SerializedDispatchOutput {
         // Ignore JSON-RPC responses sent by clients (no "method" field, has "result" or "error").
         if let Some(obj) = raw.as_object()
@@ -831,7 +1005,17 @@ impl McpServer {
                 )
                 .await
                 {
-                    Ok(tool_res) => {
+                    Ok(mut tool_res) => {
+                        if !tool_res.is_error
+                            && let Some(balance_micro) = tool_res.balance_micro
+                            && let Some(note) = self.low_credit_tracker.check_and_record(
+                                bearer_token,
+                                session_id,
+                                balance_micro,
+                            )
+                        {
+                            append_low_credit_note(&mut tool_res.text, &note);
+                        }
                         let outcome = if tool_res.is_unauthorized {
                             self.metrics.record_jsonrpc_error(
                                 method_metric,
@@ -1614,5 +1798,115 @@ mod tests {
                 "expected static pre-serialized path to beat legacy clone+serialize for {name}"
             );
         }
+    }
+
+    #[test]
+    fn low_credit_tracker_thresholds_rearm_isolation_ttl_and_eviction() {
+        let tracker = LowCreditTracker::new();
+        let t0 = Instant::now();
+
+        // Exact boundaries: >= 500_000 silent, 499_999 fires once, 400_000 silent.
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 500_000, t0).is_none());
+        let note1 = tracker
+            .check_and_record_at(Some("tok_a"), Some("ses_1"), 499_999, t0)
+            .expect("first drop below 100 credits must warn");
+        assert!(note1.contains("https://dacrel.com/dashboard?tab=credits"));
+        assert!(!note1.contains("micro"));
+        assert!(!note1.contains("tok_a"));
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 400_000, t0).is_none());
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 100_000, t0).is_none());
+
+        // Second threshold: 99_999 fires once, 50_000 and 0 stay silent.
+        let note2 = tracker
+            .check_and_record_at(Some("tok_a"), Some("ses_1"), 99_999, t0)
+            .expect("drop below 20 credits must warn once");
+        assert!(note2.contains("https://dacrel.com/dashboard?tab=credits"));
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 50_000, t0).is_none());
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 0, t0).is_none());
+
+        // Partial refund/top-up (Critical -> Low) silently re-arms Critical without re-nagging.
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 200_000, t0).is_none());
+        let note_re_crit = tracker
+            .check_and_record_at(Some("tok_a"), Some("ses_1"), 5_000, t0)
+            .expect("re-entering critical after partial top-up must warn");
+        assert!(note_re_crit.contains("(1 credit left)"), "got: {note_re_crit}");
+
+        // Full top-up (>= 500_000) clears state and re-arms Low.
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 500_000, t0).is_none());
+        let note_after_topup = tracker
+            .check_and_record_at(Some("tok_a"), Some("ses_1"), 445_000, t0)
+            .expect("drop after full top-up must warn again");
+        assert!(note_after_topup.contains("(89 credits left)"), "got: {note_after_topup}");
+
+        // Fractional credit formatting.
+        let note_frac = tracker
+            .check_and_record_at(Some("tok_frac"), Some("ses_1"), 2_500, t0)
+            .expect("fractional balance must warn");
+        assert!(note_frac.contains("(0.5 credits left)"), "got: {note_frac}");
+
+        // Multi-tenant isolation across distinct bearer tokens and distinct session IDs.
+        assert!(tracker.check_and_record_at(Some("tok_b"), Some("ses_1"), 445_000, t0).is_some());
+        assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_2"), 445_000, t0).is_some());
+        // Ambiguity guard: ("ab", "c") vs ("a", "bc") must not collide.
+        assert!(tracker.check_and_record_at(Some("ab"), Some("c"), 445_000, t0).is_some());
+        assert!(tracker.check_and_record_at(Some("a"), Some("bc"), 445_000, t0).is_some());
+
+        // TTL expiry re-arms.
+        let t_later = t0 + LOW_CREDIT_TRACKER_TTL + Duration::from_secs(1);
+        assert!(
+            tracker
+                .check_and_record_at(Some("tok_a"), Some("ses_1"), 445_000, t_later)
+                .is_some()
+        );
+
+        // Bounded eviction caps map length at MAX_LOW_CREDIT_TRACKER_ENTRIES.
+        let bounded = LowCreditTracker::new();
+        for i in 0..(MAX_LOW_CREDIT_TRACKER_ENTRIES + 50) {
+            let tok = format!("tok_{i}");
+            let ts = t0 + Duration::from_millis(i as u64);
+            let _ = bounded.check_and_record_at(Some(&tok), None, 400_000, ts);
+        }
+        assert!(bounded.entries.lock().unwrap().len() <= MAX_LOW_CREDIT_TRACKER_ENTRIES);
+
+        // Concurrent race crossing the threshold fires strictly once.
+        let race_tracker = Arc::new(LowCreditTracker::new());
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let rt = Arc::clone(&race_tracker);
+            handles.push(std::thread::spawn(move || {
+                rt.check_and_record_at(Some("tok_race"), Some("ses_race"), 445_000, t0)
+                    .is_some()
+            }));
+        }
+        let warned_count = handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|&warned| warned)
+            .count();
+        assert_eq!(warned_count, 1, "concurrent threshold crossing must warn once");
+    }
+
+    #[test]
+    fn append_low_credit_note_normalizes_blank_line_separator() {
+        let note = "Note: low";
+        let mut s0 = "hello".to_string();
+        append_low_credit_note(&mut s0, note);
+        assert_eq!(s0, "hello\n\nNote: low");
+
+        let mut s1 = "hello\n".to_string();
+        append_low_credit_note(&mut s1, note);
+        assert_eq!(s1, "hello\n\nNote: low");
+
+        let mut s2 = "hello\n\n".to_string();
+        append_low_credit_note(&mut s2, note);
+        assert_eq!(s2, "hello\n\nNote: low");
+
+        let mut s3 = "hello\n\n\n".to_string();
+        append_low_credit_note(&mut s3, note);
+        assert_eq!(s3, "hello\n\nNote: low");
+
+        let mut empty = String::new();
+        append_low_credit_note(&mut empty, note);
+        assert_eq!(empty, "Note: low");
     }
 }

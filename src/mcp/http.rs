@@ -1336,7 +1336,12 @@ async fn mcp_post_handler(
 
         let output = state
             .server
-            .handle_payload_serialized(payload, Some(&token), Some(&request_id))
+            .handle_payload_serialized_with_session(
+                payload,
+                Some(&token),
+                Some(&request_id),
+                validated_session_id.as_deref(),
+            )
             .await;
 
         // P0 OAuth 2.1 401 propagation: when upstream gateway rejects the Bearer token with 401,

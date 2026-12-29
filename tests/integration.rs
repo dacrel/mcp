@@ -11481,3 +11481,307 @@ async fn http_oauth_authorization_server_fallback_and_www_authenticate_scope() {
         "Bearer resource_metadata=\"https://mcp.dacrel.com/.well-known/oauth-protected-resource\", scope=\"mcp search lookup graph\""
     );
 }
+
+#[tokio::test]
+async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
+    use std::sync::atomic::AtomicI64;
+
+    let balance = Arc::new(AtomicI64::new(600_000));
+    let bal_search = Arc::clone(&balance);
+    let bal_account = Arc::clone(&balance);
+
+    let mock_app = Router::new()
+        .route("/health", get(|| async { axum::Json(json!({ "status": "ok" })) }))
+        .route(
+            "/v1/search",
+            post(move |headers: axum::http::HeaderMap| {
+                let bal = Arc::clone(&bal_search);
+                async move {
+                    let cur = bal.load(std::sync::atomic::Ordering::SeqCst);
+                    if cur <= 0 {
+                        return (
+                            StatusCode::PAYMENT_REQUIRED,
+                            [("x-request-id", "req_low_402")],
+                            axum::Json(json!({
+                                "error": {
+                                    "code": "insufficient_credits",
+                                    "message": "Not enough credits",
+                                    "details": {
+                                        "required_micro": 10_000,
+                                        "balance_micro": cur.max(0)
+                                    }
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let _ = headers.get("authorization");
+                    let mut resp = (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "query": "test",
+                            "mode": "fast",
+                            "hits": [],
+                            "billing": {
+                                "credits_charged_micro": 10_000,
+                                "balance_remaining_micro": cur
+                            }
+                        })),
+                    )
+                        .into_response();
+                    resp.headers_mut().insert(
+                        "x-request-id",
+                        axum::http::HeaderValue::from_static("req_low_search"),
+                    );
+                    resp.headers_mut().insert(
+                        "x-balance-micro",
+                        axum::http::HeaderValue::from_str(&cur.to_string()).unwrap(),
+                    );
+                    resp
+                }
+            }),
+        )
+        .route(
+            "/v1/account/balance",
+            get(move || {
+                let bal = Arc::clone(&bal_account);
+                async move {
+                    let cur = bal.load(std::sync::atomic::Ordering::SeqCst);
+                    let mut resp = (
+                        StatusCode::OK,
+                        axum::Json(json!({
+                            "balance_micro": cur,
+                            "currency": "EUR"
+                        })),
+                    )
+                        .into_response();
+                    resp.headers_mut().insert(
+                        "x-request-id",
+                        axum::http::HeaderValue::from_static("req_low_bal"),
+                    );
+                    resp.headers_mut().insert(
+                        "x-balance-micro",
+                        axum::http::HeaderValue::from_str(&cur.to_string()).unwrap(),
+                    );
+                    resp
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let mcp_url = start_mcp_http_server(&format!("http://{api_addr}"), None, None).await;
+    let http = reqwest::Client::new();
+
+    let call_mcp = |token: &str, session_id: Option<&str>, body: Value| {
+        let mut req = http
+            .post(format!("{mcp_url}/mcp"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json");
+        if let Some(sid) = session_id {
+            req = req.header("mcp-session-id", sid);
+        }
+        req.json(&body).send()
+    };
+
+    let init_body = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25", "clientInfo": { "name": "test" } }
+    });
+    let search_call = |id: u64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "search_law", "arguments": { "query": "art 1240" } }
+        })
+    };
+
+    let init_a1 = call_mcp("secret_tok_alpha", None, init_body.clone()).await.unwrap();
+    assert_eq!(init_a1.status(), StatusCode::OK);
+    let sid_a1 = init_a1
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Above threshold (600_000) -> silent.
+    let r1: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(2))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t1 = r1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!t1.contains("dashboard?tab=credits"), "unexpected warning above threshold: {t1}");
+
+    // 2. First drop to 445_000 (89 credits) -> quiet warning emitted once, no raw token or "micro".
+    balance.store(445_000, std::sync::atomic::Ordering::SeqCst);
+    let r2: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(3))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t2 = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t2.contains("(89 credits left)"), "missing 89 credits note: {t2}");
+    assert!(t2.contains("https://dacrel.com/dashboard?tab=credits"), "missing top-up URL: {t2}");
+    assert!(!t2.contains("secret_tok_alpha"), "raw token leaked: {t2}");
+    assert!(!t2.contains("micro"), "micro unit leaked: {t2}");
+
+    // 3. Repeat call in same session at 300_000 -> silent.
+    balance.store(300_000, std::sync::atomic::Ordering::SeqCst);
+    let r3: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(4))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t3 = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!t3.contains("dashboard?tab=credits"), "must not repeat within low band: {t3}");
+
+    // 4. Different bearer token in same session ID at 445_000 -> DOES warn.
+    balance.store(445_000, std::sync::atomic::Ordering::SeqCst);
+    let r_other_tok: Value = call_mcp("secret_tok_beta", Some(&sid_a1), search_call(5))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t_other_tok = r_other_tok["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        t_other_tok.contains("(89 credits left)"),
+        "distinct token must get its own low-credit warning: {t_other_tok}"
+    );
+
+    // 5. Same token in a new Mcp-Session-Id at 445_000 -> DOES warn.
+    let init_a2 = call_mcp("secret_tok_alpha", None, init_body.clone()).await.unwrap();
+    let sid_a2 = init_a2
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let r_new_sid: Value = call_mcp("secret_tok_alpha", Some(&sid_a2), search_call(6))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t_new_sid = r_new_sid["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        t_new_sid.contains("(89 credits left)"),
+        "new session must get its own low-credit warning: {t_new_sid}"
+    );
+
+    // 6. Drop below critical threshold (75_000 = 15 credits) -> warns once; 50_000 stays silent.
+    balance.store(75_000, std::sync::atomic::Ordering::SeqCst);
+    let r_crit1: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(7))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t_crit1 = r_crit1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(t_crit1.contains("(15 credits left)"), "missing critical note: {t_crit1}");
+
+    balance.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let r_crit2: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(8))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t_crit2 = r_crit2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!t_crit2.contains("dashboard?tab=credits"), "must not repeat within critical band: {t_crit2}");
+
+    // 7. Full top-up to 2_500_000 stays silent and re-arms.
+    balance.store(2_500_000, std::sync::atomic::Ordering::SeqCst);
+    let r_topup: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(9))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let t_topup = r_topup["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!t_topup.contains("dashboard?tab=credits"), "top-up must stay silent: {t_topup}");
+
+    // 8. Concurrent JSON-RPC batch of 2 billed calls at 445_000 warns on EXACTLY 1 of 2 results.
+    balance.store(445_000, std::sync::atomic::Ordering::SeqCst);
+    let batch_resp: Value = call_mcp(
+        "secret_tok_alpha",
+        Some(&sid_a1),
+        json!([search_call(10), search_call(11)]),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let batch_items = batch_resp.as_array().expect("batch array response");
+    assert_eq!(batch_items.len(), 2);
+    let warned_in_batch = batch_items
+        .iter()
+        .filter(|item| {
+            item["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Note: Dacrel account balance is low")
+        })
+        .count();
+    assert_eq!(warned_in_batch, 1, "batch must warn on exactly 1 of 2 calls: {batch_resp}");
+
+    // 9. Free tool (get_account_balance) and 402 error must NOT append the low-credit heads-up.
+    let init_a3 = call_mcp("secret_tok_gamma", None, init_body).await.unwrap();
+    let sid_a3 = init_a3
+        .headers()
+        .get("mcp-session-id")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let r_bal: Value = call_mcp(
+        "secret_tok_gamma",
+        Some(&sid_a3),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": { "name": "get_account_balance", "arguments": {} }
+        }),
+    )
+    .await
+    .unwrap()
+    .json()
+    .await
+    .unwrap();
+    let t_bal = r_bal["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !t_bal.contains("Note: Dacrel account balance is low"),
+        "get_account_balance must not append low-credit heads-up: {t_bal}"
+    );
+
+    balance.store(0, std::sync::atomic::Ordering::SeqCst);
+    let r_402: Value = call_mcp("secret_tok_gamma", Some(&sid_a3), search_call(13))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(r_402["result"]["isError"], true);
+    let t_402 = r_402["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !t_402.contains("Note: Dacrel account balance is low"),
+        "402 error must not append low-credit heads-up: {t_402}"
+    );
+}

@@ -54,6 +54,14 @@ pub struct ToolExecutionResult {
     pub structured_content: Option<Value>,
     pub is_error: bool,
     pub is_unauthorized: bool,
+    pub balance_micro: Option<i64>,
+}
+
+impl ToolExecutionResult {
+    fn with_balance_micro(mut self, balance_micro: Option<i64>) -> Self {
+        self.balance_micro = balance_micro;
+        self
+    }
 }
 
 fn ensure_structured_object(value: Value) -> Value {
@@ -70,6 +78,7 @@ fn tool_ok(text: String, structured: Value) -> ToolExecutionResult {
         structured_content: Some(ensure_structured_object(structured)),
         is_error: false,
         is_unauthorized: false,
+        balance_micro: None,
     }
 }
 
@@ -82,6 +91,7 @@ fn tool_ok_text(text: String) -> ToolExecutionResult {
         structured_content: None,
         is_error: false,
         is_unauthorized: false,
+        balance_micro: None,
     }
 }
 
@@ -91,6 +101,7 @@ fn tool_err_from_api(err: ApiError) -> ToolExecutionResult {
         text: err.to_tool_message(),
         structured_content: None,
         is_error: true,
+        balance_micro: None,
     }
 }
 
@@ -1000,7 +1011,7 @@ async fn handle_search_law(
                 &resp.meta,
                 include_contents_flag,
             );
-            Ok(tool_ok_text(text))
+            Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1322,7 +1333,7 @@ async fn handle_get_document(
             LookupOutcome::Found(value) => {
                 let text =
                     format_lookup_response_bounded(&req, &value, &resp.meta, Some(max_body_chars));
-                Ok(tool_ok_text(text))
+                Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
             }
             LookupOutcome::Ambiguous(amb) => {
                 let cap = capped_string_capacity(
@@ -1540,7 +1551,7 @@ async fn handle_get_documents_batch(
                 &resp.meta,
                 Some(max_body_chars),
             );
-            Ok(tool_ok_text(text))
+            Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1680,7 +1691,7 @@ async fn handle_get_citations(
                 &resp.data,
                 &resp.meta,
             );
-            Ok(tool_ok_text(text))
+            Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1710,7 +1721,7 @@ async fn handle_check_in_force(
     match client.in_force(bearer_token, request_id, &req).await {
         Ok(resp) => {
             let text = format_in_force_response(req.display_target(), &resp.data, &resp.meta);
-            Ok(tool_ok_text(text))
+            Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1821,7 +1832,7 @@ async fn handle_verify_citations(
     match client.verify(bearer_token, request_id, &req).await {
         Ok(resp) => {
             let text = format_verify_response(&resp.data, &resp.meta);
-            Ok(tool_ok_text(text))
+            Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1918,7 +1929,7 @@ async fn handle_diff_versions(
         Ok(resp) => match resp.data {
             LookupOutcome::Found(value) => {
                 let text = format_diff_response(&value, &resp.meta);
-                Ok(tool_ok_text(text))
+                Ok(tool_ok_text(text).with_balance_micro(resp.meta.balance_micro))
             }
             LookupOutcome::Ambiguous(amb) => {
                 let target_label = match (&req.citation, &req.doc_id_a, &req.doc_id_b) {
