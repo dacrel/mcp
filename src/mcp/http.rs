@@ -28,7 +28,7 @@ use crate::api_client::UpstreamHealth;
 pub use crate::config::DEFAULT_MAX_INFLIGHT;
 use crate::config::DEFAULT_API_URL;
 use crate::logging::{TRACE_ID_HEADER, attach_inbound_trace_parent, current_trace_id};
-use crate::mcp::prompts::cached_prompts_list_result;
+use crate::mcp::prompts::{cached_prompts_list_result, cached_starter_prompts_metadata};
 use crate::mcp::resources::{
     cached_resource_templates_list_result, cached_resources_list_result,
 };
@@ -822,6 +822,7 @@ async fn mcp_server_card_handler(
         },
         "tools": catalog.tools,
         "prompts": catalog.prompts,
+        "starter_prompts": cached_starter_prompts_metadata(),
         "resources": catalog.resources,
         "resource_templates": catalog.resource_templates,
         "links": {

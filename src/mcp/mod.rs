@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::api_client::ApiClient;
 use crate::mcp::prompts::{
-    PromptDispatchError, cached_prompts_list_json, get_prompt,
+    PromptDispatchError, cached_prompts_list_json, cached_starter_prompts_metadata, get_prompt,
 };
 use crate::mcp::resources::{
     ResourceDispatchError, cached_resource_templates_list_json, cached_resources_list_json,
@@ -25,7 +25,8 @@ use crate::mcp::resources::{
 };
 use crate::mcp::tools::{ToolDispatchError, cached_tools_list_json, execute_tool};
 use crate::metrics::{
-    JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, McpClientKind, Metrics, ToolMetric,
+    JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, McpClientKind, Metrics, PromptMetric,
+    ToolMetric,
 };
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -911,26 +912,39 @@ impl McpServer {
                     }
                 };
 
+                let prompt_metric = PromptMetric::from_prompt_name(&prompt_params.name);
                 match get_prompt(&prompt_params.name, prompt_params.arguments) {
-                    Ok(result) => self.ok_output(method_metric, id, result),
-                    Err(PromptDispatchError::UnknownPrompt(name)) => self.rpc_err_output(
-                        method_metric,
-                        ToolMetric::None,
-                        JsonRpcErrorKind::InvalidParams,
-                        id,
-                        format!(
-                            "Unknown prompt '{name}'. Available prompts: research_french_law, verify_legal_citation, audit_legal_brief."
-                        ),
-                        None,
-                    ),
-                    Err(PromptDispatchError::InvalidParams(msg)) => self.rpc_err_output(
-                        method_metric,
-                        ToolMetric::None,
-                        JsonRpcErrorKind::InvalidParams,
-                        id,
-                        msg,
-                        None,
-                    ),
+                    Ok(result) => {
+                        self.metrics
+                            .record_prompt_request(prompt_metric, JsonRpcOutcome::Ok);
+                        self.ok_output(method_metric, id, result)
+                    }
+                    Err(PromptDispatchError::UnknownPrompt(name)) => {
+                        self.metrics
+                            .record_prompt_request(PromptMetric::Unknown, JsonRpcOutcome::RpcError);
+                        self.rpc_err_output(
+                            method_metric,
+                            ToolMetric::None,
+                            JsonRpcErrorKind::InvalidParams,
+                            id,
+                            format!(
+                                "Unknown prompt '{name}'. Available prompts: research_french_law, verify_legal_citation, audit_legal_brief, quickstart_verify_brief, quickstart_check_article_date, quickstart_diff_versions."
+                            ),
+                            None,
+                        )
+                    }
+                    Err(PromptDispatchError::InvalidParams(msg)) => {
+                        self.metrics
+                            .record_prompt_request(prompt_metric, JsonRpcOutcome::RpcError);
+                        self.rpc_err_output(
+                            method_metric,
+                            ToolMetric::None,
+                            JsonRpcErrorKind::InvalidParams,
+                            id,
+                            msg,
+                            None,
+                        )
+                    }
                 }
             }
             "resources/list" => {
@@ -1074,7 +1088,7 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     PROTOCOL_VERSION
 }
 
-pub const MCP_INSTRUCTIONS: &str = "35 official French/EU corpora (list_sources). Mandatory workflow: 1. Search with search_law before citing—use mode:\"hybrid\" for conceptual/multi-issue questions and \"fast\" for exact lookups (filter: date, decision_date_from/to, authority_level, cites, sources). 2. Hydrate with get_document/get_documents_batch (or dacrel://doc/{source}/{id}) when snippets omit the decisive clause, date, figure, or dispositif. 3. Cover all legal issues even if hits are partial; traverse with get_citations (per_source_limit, sort_by), cite-check with verify_citations, redline with diff_versions. Pass include_fate:true on key statutes/rulings for normative_fate (QPC & verified appellate_review); treat higher_court_citations as untyped mentions and never assume no_recorded_review means upheld or final. Cite doc_id, dates, state, official_url. Prompts: research_french_law, verify_legal_citation, audit_legal_brief; resources: dacrel://guide, dacrel://trust.";
+pub const MCP_INSTRUCTIONS: &str = "35 official French/EU corpora (list_sources). Workflow: 1. search_law first—mode:\"hybrid\" (conceptual) or \"fast\" (exact); filter: date, decision_date_from/to, authority_level, cites, sources. 2. get_document/get_documents_batch (dacrel://doc/{source}/{id}) when snippets omit the decisive clause, date, figure, or dispositif. 3. Cover all legal issues; get_citations (per_source_limit, sort_by), verify_citations, diff_versions. include_fate:true for normative_fate (QPC & appellate_review); higher_court_citations are untyped mentions; no_recorded_review != upheld/final. Cite doc_id, dates, state, official_url. Prompts: research_french_law, verify_legal_citation, audit_legal_brief; zero-arg: quickstart_verify_brief, quickstart_check_article_date, quickstart_diff_versions. Resources: dacrel://guide, dacrel://trust.";
 
 fn build_initialize_result(negotiated: &'static str) -> Value {
     json!({
@@ -1159,7 +1173,8 @@ fn build_discover_result() -> Value {
                 "name": SERVER_NAME,
                 "title": SERVER_TITLE,
                 "version": SERVER_VERSION
-            }
+            },
+            "com.dacrel/starterPrompts": cached_starter_prompts_metadata()
         }
     })
 }
@@ -1300,6 +1315,12 @@ mod tests {
         assert_eq!(
             discover["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
             SERVER_NAME
+        );
+        assert_eq!(
+            discover["_meta"]["com.dacrel/starterPrompts"]
+                .as_array()
+                .map(Vec::len),
+            Some(3)
         );
         assert!(std::ptr::eq(
             cached_tools_list_result(),

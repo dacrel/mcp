@@ -244,7 +244,7 @@ const GUIDE_MARKDOWN: &str = r#"# Dacrel French & EU Legal Retrieval Guide
 
 1. **Discover corpora (`list_sources` / `dacrel://sources`)**: Inspect the 35 official French & EU open-data corpora (`LEGI`, `JORF`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `BOFIP`, `CNIL`, `EURLEX`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`, and more).
 2. **Search snippets-first (`search_law`)**:
-   - `include_snippets` and `include_visas` default to `true` when `include_contents` is omitted/false, returning titles, legal state, snippets, inline governing visas, and authority badges without dumping full text bodies.
+   - `include_snippets` defaults to `true` when `include_contents` is omitted/false (pass `include_visas: true` to attach up to 5 governing visas on court hits), returning titles, legal state, snippets, and authority badges without dumping full text bodies.
    - Use `mode: "fast"` for exact citations/keywords and `mode: "hybrid"` for conceptual questions.
    - Narrow jurisprudence with `date`, `decision_date_from`/`decision_date_to`, `authority_level` (`"all"`, `"published"`, `"landmark"`), `cites`, `sources`, and `exclude`.
 3. **Traverse citations (`get_citations`)**:
@@ -277,6 +277,17 @@ Pass `include_fate: true` on `get_document`, `check_in_force`, or `get_citations
 ## Ambiguous Lookups (`candidate_paths`)
 
 If an identifier matches multiple archive versions, `get_document` and `get_documents_batch` return `status: "ambiguous"` with `candidate_paths`. Re-fetch with `path` set to the exact entry, or pass `all: true`.
+
+## Quickstart: 3 First Legal Prompts (Claude & Cursor)
+
+Invoke these zero-required-argument MCP prompts directly (or paste the ready-to-run query below):
+
+1. **`quickstart_verify_brief`** — *Vérifier les citations d'un projet de conclusions* (`verify_citations`, `diff_versions`):
+   > Utilise Dacrel (verify_citations) pour vérifier toutes les références juridiques de cet extrait de conclusions et produis un tableau de contrôle (🟢/🟠/🔴) avec liens officiels Légifrance : « Sur le fondement de l'article 1382 du Code civil, de l'article 1240 du Code civil et de l'article L. 1235-3 du Code civil, le demandeur sollicite l'indemnisation intégrale de son préjudice. »
+2. **`quickstart_check_article_date`** — *Vérifier un article en vigueur à une date passée* (`check_in_force`, `get_document`):
+   > Utilise Dacrel (check_in_force avec include_fate=true puis get_document) pour vérifier quelle version exacte de l'article 1134 du Code civil était en vigueur le 2015-06-01 (date des faits), son texte intégral officiel et ce qu'il est devenu après la réforme de 2016.
+3. **`quickstart_diff_versions`** — *Comparer deux versions d'un article (avant/après réforme)* (`diff_versions`):
+   > Utilise Dacrel (diff_versions) pour comparer la rédaction de l'article L. 1235-3 du Code du travail entre le 2017-01-01 et le 2018-01-01 (barème Macron), affiche le diff mot à mot et résume les changements juridiques clés avec liens officiels.
 
 ## Feedback (`send_feedback`)
 

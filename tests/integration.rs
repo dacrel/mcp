@@ -2774,9 +2774,27 @@ async fn prompts_list_and_get_workflows_and_validation() {
         vec![
             "research_french_law",
             "verify_legal_citation",
-            "audit_legal_brief"
+            "audit_legal_brief",
+            "quickstart_verify_brief",
+            "quickstart_check_article_date",
+            "quickstart_diff_versions"
         ]
     );
+    for prompt in prompts {
+        let title = prompt["title"].as_str().unwrap_or("");
+        assert!(!title.is_empty(), "prompt missing title: {prompt}");
+    }
+    for prompt in &prompts[3..] {
+        let has_required = prompt["arguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|arg| arg["required"] == true);
+        assert!(
+            !has_required,
+            "quickstart prompt must have zero required args: {prompt}"
+        );
+    }
 
     // 2. prompts/get research_french_law with as_of_date
     let research_resp = server
@@ -2926,6 +2944,10 @@ async fn resources_list_and_read_guide_and_sources() {
     assert_eq!(guide_item["uri"], "dacrel://guide");
     assert_eq!(guide_item["mimeType"], "text/markdown");
     let guide_text = guide_item["text"].as_str().unwrap();
+    assert!(guide_text.contains("Quickstart: 3 First Legal Prompts (Claude & Cursor)"));
+    assert!(guide_text.contains("quickstart_verify_brief"));
+    assert!(guide_text.contains("quickstart_check_article_date"));
+    assert!(guide_text.contains("quickstart_diff_versions"));
     assert!(guide_text.contains("doc_id"));
     assert!(guide_text.contains("YYYY-MM-DD"));
     assert!(!guide_text.contains("HTTP 409"));
@@ -3127,7 +3149,7 @@ async fn streamable_http_supports_batch_prompts_and_resources() {
         .json()
         .await
         .unwrap();
-    assert_eq!(prompts_resp["result"]["prompts"].as_array().unwrap().len(), 3);
+    assert_eq!(prompts_resp["result"]["prompts"].as_array().unwrap().len(), 6);
 
     // resources/read dacrel://sources over Streamable HTTP
     let res_resp: Value = http
@@ -6721,6 +6743,9 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
     assert!(instructions.contains("diff_versions"));
     assert!(instructions.contains("dacrel://doc/{source}/{id}"));
     assert!(instructions.contains("audit_legal_brief"));
+    assert!(instructions.contains("quickstart_verify_brief"));
+    assert!(instructions.contains("quickstart_check_article_date"));
+    assert!(instructions.contains("quickstart_diff_versions"));
     assert!(instructions.contains("mode:\"hybrid\""));
     assert!(instructions.contains("get_documents_batch"));
     assert!(instructions.contains("when snippets omit the decisive clause"));
@@ -6779,6 +6804,181 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
             .unwrap();
         assert_eq!(err["error"]["code"], -32602);
     }
+}
+
+#[tokio::test]
+async fn quickstart_prompts_zero_arg_overrides_validation_and_prometheus_metrics() {
+    let (api_url, _mock_state) = start_mock_api().await;
+    let client = ApiClient::new(&api_url, Duration::from_secs(10)).unwrap();
+    let server = McpServer::new(client);
+
+    // 1. All 3 quickstart prompts succeed with {} and omitted/null arguments.
+    let expected_defaults = [
+        (
+            "quickstart_verify_brief",
+            &["article 1382 du Code civil", "article 1240 du Code civil", "article L. 1235-3 du Code civil", "verify_citations", "diff_versions"][..],
+        ),
+        (
+            "quickstart_check_article_date",
+            &["Article 1134 du Code civil", "2015-06-01", "check_in_force", "get_document", "include_fate"][..],
+        ),
+        (
+            "quickstart_diff_versions",
+            &["Article L. 1235-3 du Code du travail", "2017-01-01", "2018-01-01", "diff_versions"][..],
+        ),
+    ];
+
+    for (name, tokens) in expected_defaults {
+        for params in [
+            json!({ "name": name }),
+            json!({ "name": name, "arguments": null }),
+            json!({ "name": name, "arguments": {} }),
+        ] {
+            let resp = server
+                .handle_payload(
+                    json!({ "jsonrpc": "2.0", "id": 10, "method": "prompts/get", "params": params }),
+                    None,
+                )
+                .await
+                .response
+                .unwrap();
+            let text = resp["result"]["messages"][0]["content"]["text"]
+                .as_str()
+                .unwrap_or_else(|| panic!("expected text message for {name}: {resp}"));
+            for tok in tokens {
+                assert!(text.contains(tok), "{name} missing '{tok}' in:\n{text}");
+            }
+        }
+    }
+
+    // 2. Custom overrides work cleanly.
+    let v_override = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "prompts/get",
+                "params": {
+                    "name": "quickstart_verify_brief",
+                    "arguments": { "brief_text": "Article 700 du CPC", "as_of_date": "2024-05-01" }
+                }
+            }),
+            None,
+        )
+        .await
+        .response
+        .unwrap();
+    let v_text = v_override["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(v_text.contains("Article 700 du CPC") && v_text.contains("2024-05-01"));
+
+    let c_override = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "prompts/get",
+                "params": {
+                    "name": "quickstart_check_article_date",
+                    "arguments": { "citation": "art. 1240 C. civ.", "as_of_date": "2019-03-10" }
+                }
+            }),
+            None,
+        )
+        .await
+        .response
+        .unwrap();
+    let c_text = c_override["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(c_text.contains("art. 1240 C. civ.") && c_text.contains("2019-03-10"));
+
+    let d_override = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "prompts/get",
+                "params": {
+                    "name": "quickstart_diff_versions",
+                    "arguments": {
+                        "citation": "art. L. 1237-11 C. trav.",
+                        "date_from": "2020-01-01",
+                        "date_to": "2020-01-01"
+                    }
+                }
+            }),
+            None,
+        )
+        .await
+        .response
+        .unwrap();
+    let d_text = d_override["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(d_text.contains("art. L. 1237-11 C. trav.") && d_text.contains("2020-01-01"));
+
+    // 3. Negative fail-closed validation (-32602): unknown field, blank override, control chars,
+    //    over-length, invalid date, inverted date_from > date_to, unknown prompt.
+    for bad_params in [
+        json!({ "name": "quickstart_verify_brief", "arguments": { "unexpected": "x" } }),
+        json!({ "name": "quickstart_verify_brief", "arguments": { "brief_text": "   " } }),
+        json!({ "name": "quickstart_verify_brief", "arguments": { "brief_text": "bad\x07text" } }),
+        json!({ "name": "quickstart_verify_brief", "arguments": { "brief_text": "b".repeat(32769) } }),
+        json!({ "name": "quickstart_verify_brief", "arguments": { "as_of_date": "15/01/2025" } }),
+        json!({ "name": "quickstart_check_article_date", "arguments": { "unknown": true } }),
+        json!({ "name": "quickstart_check_article_date", "arguments": { "citation": "" } }),
+        json!({ "name": "quickstart_check_article_date", "arguments": { "citation": "art.\n1134" } }),
+        json!({ "name": "quickstart_check_article_date", "arguments": { "citation": "x".repeat(513) } }),
+        json!({ "name": "quickstart_check_article_date", "arguments": { "as_of_date": "2025-13-01" } }),
+        json!({ "name": "quickstart_diff_versions", "arguments": { "date_from": "2020-01-01", "date_to": "2019-12-31" } }),
+        json!({ "name": "quickstart_diff_versions", "arguments": { "citation": "   " } }),
+        json!({ "name": "quickstart_diff_versions", "arguments": { "citation": "art.\x001235" } }),
+        json!({ "name": "quickstart_diff_versions", "arguments": { "date_to": "2020-02-30" } }),
+        json!({ "name": "quickstart_diff_versions", "arguments": { "extra": "nope" } }),
+    ] {
+        let err = server
+            .handle_payload(
+                json!({ "jsonrpc": "2.0", "id": 14, "method": "prompts/get", "params": bad_params }),
+                None,
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(err["error"]["code"], -32602, "expected -32602 for {bad_params}: {err}");
+    }
+
+    let unknown_err = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 15,
+                "method": "prompts/get",
+                "params": { "name": "secret_nonexistent_prompt", "arguments": {} }
+            }),
+            None,
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(unknown_err["error"]["code"], -32602);
+    let unknown_msg = unknown_err["error"]["message"].as_str().unwrap();
+    for pname in [
+        "research_french_law",
+        "verify_legal_citation",
+        "audit_legal_brief",
+        "quickstart_verify_brief",
+        "quickstart_check_article_date",
+        "quickstart_diff_versions",
+    ] {
+        assert!(unknown_msg.contains(pname), "UnknownPrompt missing {pname}: {unknown_msg}");
+    }
+
+    // 4. Prometheus counter tracks per-prompt ok & rpc_error without leaking raw unknown prompt name.
+    let prom = server.metrics().render_prometheus();
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"quickstart_verify_brief\",outcome=\"ok\"} 4"));
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"quickstart_verify_brief\",outcome=\"rpc_error\"} 5"));
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"quickstart_check_article_date\",outcome=\"ok\"} 4"));
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"quickstart_check_article_date\",outcome=\"rpc_error\"} 5"));
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"quickstart_diff_versions\",outcome=\"ok\"} 4"));
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"quickstart_diff_versions\",outcome=\"rpc_error\"} 5"));
+    assert!(prom.contains("dacrel_mcp_prompt_requests_total{prompt=\"unknown\",outcome=\"rpc_error\"} 1"));
+    assert!(!prom.contains("secret_nonexistent_prompt"));
 }
 
 #[tokio::test]
@@ -7122,9 +7322,32 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
             json!([
                 "research_french_law",
                 "verify_legal_citation",
-                "audit_legal_brief"
+                "audit_legal_brief",
+                "quickstart_verify_brief",
+                "quickstart_check_article_date",
+                "quickstart_diff_versions"
             ])
         );
+        let starter_prompts = card["starter_prompts"].as_array().expect("starter_prompts array");
+        assert_eq!(starter_prompts.len(), 3);
+        let starter_names: Vec<&str> = starter_prompts
+            .iter()
+            .map(|p| p["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            starter_names,
+            vec![
+                "quickstart_verify_brief",
+                "quickstart_check_article_date",
+                "quickstart_diff_versions"
+            ]
+        );
+        for item in starter_prompts {
+            for key in ["name", "title", "description", "tools", "claude_prompt", "cursor_prompt", "prompt"] {
+                assert!(item.get(key).is_some(), "starter_prompts item missing {key}: {item}");
+            }
+            assert_eq!(item["prompt"], item["claude_prompt"]);
+        }
         assert_eq!(
             card["resources"],
             json!(["dacrel://sources", "dacrel://guide", "dacrel://trust"])
@@ -8944,6 +9167,14 @@ async fn mcp_protocol_version_header_validated_on_post_initialize_http_requests(
         let versions = body["result"]["supportedVersions"].as_array().unwrap();
         assert!(versions.iter().any(|v| v == "2026-07-28"));
         assert!(versions.iter().any(|v| v == "2025-11-25"));
+        assert!(body["result"]["_meta"]["io.modelcontextprotocol/serverInfo"].is_object());
+        let starters = body["result"]["_meta"]["com.dacrel/starterPrompts"]
+            .as_array()
+            .expect("server/discover _meta com.dacrel/starterPrompts");
+        assert_eq!(starters.len(), 3);
+        assert_eq!(starters[0]["name"], "quickstart_verify_brief");
+        assert_eq!(starters[1]["name"], "quickstart_check_article_date");
+        assert_eq!(starters[2]["name"], "quickstart_diff_versions");
     }
 
     // 3. Post-initialize POST /mcp with unsupported or empty version fails closed with HTTP 400

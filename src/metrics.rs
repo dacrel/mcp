@@ -467,8 +467,56 @@ impl McpClientKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptMetric {
+    ResearchFrenchLaw = 0,
+    VerifyLegalCitation = 1,
+    AuditLegalBrief = 2,
+    QuickstartVerifyBrief = 3,
+    QuickstartCheckArticleDate = 4,
+    QuickstartDiffVersions = 5,
+    Unknown = 6,
+}
+
+impl PromptMetric {
+    pub const ALL: [Self; 7] = [
+        Self::ResearchFrenchLaw,
+        Self::VerifyLegalCitation,
+        Self::AuditLegalBrief,
+        Self::QuickstartVerifyBrief,
+        Self::QuickstartCheckArticleDate,
+        Self::QuickstartDiffVersions,
+        Self::Unknown,
+    ];
+
+    pub fn from_prompt_name(name: &str) -> Self {
+        match name {
+            "research_french_law" => Self::ResearchFrenchLaw,
+            "verify_legal_citation" => Self::VerifyLegalCitation,
+            "audit_legal_brief" => Self::AuditLegalBrief,
+            "quickstart_verify_brief" => Self::QuickstartVerifyBrief,
+            "quickstart_check_article_date" => Self::QuickstartCheckArticleDate,
+            "quickstart_diff_versions" => Self::QuickstartDiffVersions,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ResearchFrenchLaw => "research_french_law",
+            Self::VerifyLegalCitation => "verify_legal_citation",
+            Self::AuditLegalBrief => "audit_legal_brief",
+            Self::QuickstartVerifyBrief => "quickstart_verify_brief",
+            Self::QuickstartCheckArticleDate => "quickstart_check_article_date",
+            Self::QuickstartDiffVersions => "quickstart_diff_versions",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 const NUM_RPC_METHODS: usize = JsonRpcMethod::ALL.len();
 const NUM_TOOLS: usize = ToolMetric::ALL.len();
+const NUM_PROMPTS: usize = PromptMetric::ALL.len();
 const NUM_RPC_OUTCOMES: usize = JsonRpcOutcome::ALL.len();
 const NUM_RPC_ERR_KINDS: usize = JsonRpcErrorKind::ALL.len();
 const NUM_UPSTREAM_ENDPOINTS: usize = UpstreamEndpoint::ALL.len();
@@ -476,6 +524,7 @@ const NUM_UPSTREAM_STATUSES: usize = UPSTREAM_STATUS_LABELS.len();
 
 const JSONRPC_REQ_LEN: usize = NUM_RPC_METHODS * NUM_TOOLS * NUM_RPC_OUTCOMES;
 const JSONRPC_ERR_LEN: usize = NUM_RPC_METHODS * NUM_TOOLS * NUM_RPC_ERR_KINDS;
+const PROMPT_REQ_LEN: usize = NUM_PROMPTS * NUM_RPC_OUTCOMES;
 const UPSTREAM_REQ_LEN: usize = NUM_UPSTREAM_ENDPOINTS * NUM_UPSTREAM_STATUSES;
 
 struct LatencyHistogram {
@@ -523,6 +572,7 @@ impl LatencyHistogram {
 pub struct Metrics {
     jsonrpc_requests: Box<[AtomicU64; JSONRPC_REQ_LEN]>,
     jsonrpc_errors: Box<[AtomicU64; JSONRPC_ERR_LEN]>,
+    prompt_requests: Box<[AtomicU64; PROMPT_REQ_LEN]>,
     upstream_requests: Box<[AtomicU64; UPSTREAM_REQ_LEN]>,
     upstream_retries: [AtomicU64; NUM_UPSTREAM_ENDPOINTS],
     upstream_latencies: [LatencyHistogram; NUM_UPSTREAM_ENDPOINTS],
@@ -580,9 +630,17 @@ impl Metrics {
             .try_into()
             .expect("fixed upstream_requests length");
 
+        let prompt_requests: Box<[AtomicU64; PROMPT_REQ_LEN]> = (0..PROMPT_REQ_LEN)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .expect("fixed prompt_requests length");
+
         Self {
             jsonrpc_requests,
             jsonrpc_errors,
+            prompt_requests,
             upstream_requests,
             upstream_retries: std::array::from_fn(|_| AtomicU64::new(0)),
             upstream_latencies: std::array::from_fn(|_| LatencyHistogram::new()),
@@ -637,6 +695,15 @@ impl Metrics {
     ) {
         let idx = Self::jsonrpc_err_idx(method, tool, kind);
         self.jsonrpc_errors[idx].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn prompt_req_idx(prompt: PromptMetric, outcome: JsonRpcOutcome) -> usize {
+        (prompt as usize) * NUM_RPC_OUTCOMES + (outcome as usize)
+    }
+
+    pub fn record_prompt_request(&self, prompt: PromptMetric, outcome: JsonRpcOutcome) {
+        let idx = Self::prompt_req_idx(prompt, outcome);
+        self.prompt_requests[idx].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_upstream_request(
@@ -716,6 +783,24 @@ impl Metrics {
                             count
                         );
                     }
+                }
+            }
+        }
+
+        out.push_str("# HELP dacrel_mcp_prompt_requests_total Total MCP prompts/get requests by prompt name and outcome.\n");
+        out.push_str("# TYPE dacrel_mcp_prompt_requests_total counter\n");
+        for prompt in PromptMetric::ALL {
+            for outcome in JsonRpcOutcome::ALL {
+                let count = self.prompt_requests[Self::prompt_req_idx(prompt, outcome)]
+                    .load(Ordering::Relaxed);
+                if count > 0 {
+                    let _ = writeln!(
+                        out,
+                        "dacrel_mcp_prompt_requests_total{{prompt=\"{}\",outcome=\"{}\"}} {}",
+                        prompt.as_str(),
+                        outcome.as_str(),
+                        count
+                    );
                 }
             }
         }
@@ -1000,5 +1085,55 @@ mod tests {
                 "Prometheus output leaked raw client string {forbidden:?}"
             );
         }
+    }
+
+    #[test]
+    fn prompt_metric_classifies_all_known_prompts_and_never_emits_raw_names() {
+        for (idx, prompt) in PromptMetric::ALL.iter().enumerate() {
+            assert_eq!(*prompt as usize, idx, "PromptMetric::ALL order mismatch");
+        }
+
+        let metrics = Metrics::new();
+        for (raw, expected) in [
+            ("research_french_law", PromptMetric::ResearchFrenchLaw),
+            ("verify_legal_citation", PromptMetric::VerifyLegalCitation),
+            ("audit_legal_brief", PromptMetric::AuditLegalBrief),
+            ("quickstart_verify_brief", PromptMetric::QuickstartVerifyBrief),
+            (
+                "quickstart_check_article_date",
+                PromptMetric::QuickstartCheckArticleDate,
+            ),
+            ("quickstart_diff_versions", PromptMetric::QuickstartDiffVersions),
+            ("secret_prompt_alice@example.com", PromptMetric::Unknown),
+        ] {
+            let classified = PromptMetric::from_prompt_name(raw);
+            assert_eq!(classified, expected, "unexpected PromptMetric for {raw:?}");
+            metrics.record_prompt_request(classified, JsonRpcOutcome::Ok);
+        }
+        metrics.record_prompt_request(PromptMetric::QuickstartVerifyBrief, JsonRpcOutcome::RpcError);
+
+        let text = metrics.render_prometheus();
+        assert!(text.contains(
+            "dacrel_mcp_prompt_requests_total{prompt=\"research_french_law\",outcome=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "dacrel_mcp_prompt_requests_total{prompt=\"quickstart_verify_brief\",outcome=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "dacrel_mcp_prompt_requests_total{prompt=\"quickstart_verify_brief\",outcome=\"rpc_error\"} 1"
+        ));
+        assert!(text.contains(
+            "dacrel_mcp_prompt_requests_total{prompt=\"quickstart_check_article_date\",outcome=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "dacrel_mcp_prompt_requests_total{prompt=\"quickstart_diff_versions\",outcome=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "dacrel_mcp_prompt_requests_total{prompt=\"unknown\",outcome=\"ok\"} 1"
+        ));
+        assert!(
+            !text.contains("secret_prompt_alice@example.com"),
+            "Prometheus output leaked raw unknown prompt name"
+        );
     }
 }

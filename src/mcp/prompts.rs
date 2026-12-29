@@ -9,6 +9,57 @@ const MAX_PROMPT_QUESTION_CHARS: usize = 4096;
 const MAX_PROMPT_CITATION_CHARS: usize = 512;
 const MAX_PROMPT_BRIEF_TEXT_BYTES: usize = 32 * 1024;
 
+const DEFAULT_QUICKSTART_BRIEF_TEXT: &str = "Sur le fondement de l'article 1382 du Code civil, de l'article 1240 du Code civil et de l'article L. 1235-3 du Code civil, le demandeur sollicite l'indemnisation intégrale de son préjudice.";
+const DEFAULT_QUICKSTART_CHECK_CITATION: &str = "Article 1134 du Code civil";
+const DEFAULT_QUICKSTART_CHECK_DATE: &str = "2015-06-01";
+const DEFAULT_QUICKSTART_DIFF_CITATION: &str = "Article L. 1235-3 du Code du travail";
+const DEFAULT_QUICKSTART_DIFF_FROM_DATE: &str = "2017-01-01";
+const DEFAULT_QUICKSTART_DIFF_TO_DATE: &str = "2018-01-01";
+
+/// Canonical starter-prompt metadata shared across `server/discover` (`_meta`),
+/// `/.well-known/mcp/server-card.json` (`starter_prompts`), and Gateway discovery.
+/// Keep byte-for-byte in lockstep with `gateway/src/api/discovery.rs::mcp_starter_prompts`.
+pub fn cached_starter_prompts_metadata() -> &'static Value {
+    static STARTER_PROMPTS: OnceLock<Value> = OnceLock::new();
+    STARTER_PROMPTS.get_or_init(|| {
+        let verify_claude = "Utilise Dacrel (verify_citations) pour vérifier toutes les références juridiques de cet extrait de conclusions et produis un tableau de contrôle (🟢/🟠/🔴) avec liens officiels Légifrance : « Sur le fondement de l'article 1382 du Code civil, de l'article 1240 du Code civil et de l'article L. 1235-3 du Code civil, le demandeur sollicite l'indemnisation intégrale de son préjudice. »";
+        let verify_cursor = "Avec le serveur MCP Dacrel (verify_citations), vérifie les citations juridiques de cet extrait (ou du fichier ouvert) et signale tout article abrogé, recodifié ou attribué au mauvais code avec lien officiel : « art. 1382 C. civ., art. 1240 C. civ., art. L. 1235-3 C. civ. »";
+        let check_claude = "Utilise Dacrel (check_in_force avec include_fate=true puis get_document) pour vérifier quelle version exacte de l'article 1134 du Code civil était en vigueur le 2015-06-01 (date des faits), son texte intégral officiel et ce qu'il est devenu après la réforme de 2016.";
+        let check_cursor = "Avec le serveur MCP Dacrel (check_in_force + get_document, include_fate=true), vérifie la version exacte de l'article 1134 du Code civil en vigueur au 2015-06-01, cite le doc_id canonique, les dates de version et le lien officiel Légifrance.";
+        let diff_claude = "Utilise Dacrel (diff_versions) pour comparer la rédaction de l'article L. 1235-3 du Code du travail entre le 2017-01-01 et le 2018-01-01 (barème Macron), affiche le diff mot à mot et résume les changements juridiques clés avec liens officiels.";
+        let diff_cursor = "Avec le serveur MCP Dacrel (diff_versions), génère le diff mot à mot de l'article L. 1235-3 du Code du travail entre le 2017-01-01 et le 2018-01-01 et résume l'impact pratique des modifications.";
+        json!([
+            {
+                "name": "quickstart_verify_brief",
+                "title": "Vérifier les citations d'un projet de conclusions",
+                "description": "Zero-config starter prompt: audit a sample French legal brief containing a repealed article, an active article, and a wrong-code citation trap.",
+                "tools": ["verify_citations", "diff_versions"],
+                "claude_prompt": verify_claude,
+                "cursor_prompt": verify_cursor,
+                "prompt": verify_claude
+            },
+            {
+                "name": "quickstart_check_article_date",
+                "title": "Vérifier un article en vigueur à une date passée",
+                "description": "Zero-config starter prompt: check which exact version of Article 1134 of the French Civil Code was in force on 2015-06-01 and what replaced it after the 2016 reform.",
+                "tools": ["check_in_force", "get_document"],
+                "claude_prompt": check_claude,
+                "cursor_prompt": check_cursor,
+                "prompt": check_claude
+            },
+            {
+                "name": "quickstart_diff_versions",
+                "title": "Comparer deux versions d'un article (avant/après réforme)",
+                "description": "Zero-config starter prompt: generate a word-level redline of Article L. 1235-3 of the French Labour Code between 2017-01-01 and 2018-01-01.",
+                "tools": ["diff_versions"],
+                "claude_prompt": diff_claude,
+                "cursor_prompt": diff_cursor,
+                "prompt": diff_claude
+            }
+        ])
+    })
+}
+
 #[derive(Debug)]
 pub enum PromptDispatchError {
     UnknownPrompt(String),
@@ -33,6 +84,7 @@ pub fn list_prompt_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "research_french_law",
+            "title": "Recherche juridique France & UE",
             "description": "Guided French and EU legal research workflow enforcing canonical doc_id citations, effective dates, legal state, and open-world appellate review checks.",
             "arguments": [
                 {
@@ -49,6 +101,7 @@ pub fn list_prompt_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "verify_legal_citation",
+            "title": "Vérifier une citation juridique",
             "description": "Verify whether a cited French or EU article or court decision exists, its version in force on an optional date, its normative fate, and citing authorities.",
             "arguments": [
                 {
@@ -65,6 +118,7 @@ pub fn list_prompt_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "audit_legal_brief",
+            "title": "Auditer les citations d'un mémoire",
             "description": "Audit a draft French or EU legal brief by batch cite-checking every reference, redlining amended statutes, and verifying normative fate on decisive authorities.",
             "arguments": [
                 {
@@ -80,6 +134,62 @@ pub fn list_prompt_definitions() -> Vec<Value> {
                 {
                     "name": "compare_from_date",
                     "description": "Optional earlier date in YYYY-MM-DD format to redline amended statutory provisions via diff_versions against as_of_date or current law.",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "quickstart_verify_brief",
+            "title": "Vérifier les citations d'un projet de conclusions",
+            "description": "Zero-config starter prompt: audit a sample French legal brief (art. 1382 C. civ., art. 1240 C. civ., art. L. 1235-3 C. civ.) with verify_citations and diff_versions.",
+            "arguments": [
+                {
+                    "name": "brief_text",
+                    "description": "Optional brief excerpt to audit (defaults to a ready-to-run excerpt with repealed, active, and wrong-code citations).",
+                    "required": false
+                },
+                {
+                    "name": "as_of_date",
+                    "description": "Optional reference date in YYYY-MM-DD format (e.g. '2025-01-15') for temporal validity checking.",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "quickstart_check_article_date",
+            "title": "Vérifier un article en vigueur à une date passée",
+            "description": "Zero-config starter prompt: check which exact version of Article 1134 of the French Civil Code was in force on 2015-06-01 with check_in_force and get_document.",
+            "arguments": [
+                {
+                    "name": "citation",
+                    "description": "Optional citation or doc_id to check (defaults to 'Article 1134 du Code civil').",
+                    "required": false
+                },
+                {
+                    "name": "as_of_date",
+                    "description": "Optional historical reference date in YYYY-MM-DD format (defaults to '2015-06-01').",
+                    "required": false
+                }
+            ]
+        }),
+        json!({
+            "name": "quickstart_diff_versions",
+            "title": "Comparer deux versions d'un article (avant/après réforme)",
+            "description": "Zero-config starter prompt: redline Article L. 1235-3 of the French Labour Code between 2017-01-01 and 2018-01-01 using diff_versions.",
+            "arguments": [
+                {
+                    "name": "citation",
+                    "description": "Optional statutory citation to diff (defaults to 'Article L. 1235-3 du Code du travail').",
+                    "required": false
+                },
+                {
+                    "name": "date_from",
+                    "description": "Optional baseline date in YYYY-MM-DD format (defaults to '2017-01-01').",
+                    "required": false
+                },
+                {
+                    "name": "date_to",
+                    "description": "Optional comparison date in YYYY-MM-DD format (defaults to '2018-01-01').",
                     "required": false
                 }
             ]
@@ -109,6 +219,28 @@ struct AuditLegalBriefArgs {
     compare_from_date: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuickstartVerifyBriefArgs {
+    brief_text: Option<String>,
+    as_of_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuickstartCheckArticleDateArgs {
+    citation: Option<String>,
+    as_of_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuickstartDiffVersionsArgs {
+    citation: Option<String>,
+    date_from: Option<String>,
+    date_to: Option<String>,
+}
+
 pub fn get_prompt(name: &str, arguments: Value) -> Result<Value, PromptDispatchError> {
     let args = match arguments {
         Value::Null => json!({}),
@@ -119,8 +251,62 @@ pub fn get_prompt(name: &str, arguments: Value) -> Result<Value, PromptDispatchE
         "research_french_law" => build_research_french_law(args),
         "verify_legal_citation" => build_verify_legal_citation(args),
         "audit_legal_brief" => build_audit_legal_brief(args),
+        "quickstart_verify_brief" => build_quickstart_verify_brief(args),
+        "quickstart_check_article_date" => build_quickstart_check_article_date(args),
+        "quickstart_diff_versions" => build_quickstart_diff_versions(args),
         other => Err(PromptDispatchError::UnknownPrompt(other.to_string())),
     }
+}
+
+fn validate_single_line_field<'a>(
+    raw: &'a str,
+    prompt_name: &str,
+    field_name: &str,
+    max_chars: usize,
+) -> Result<&'a str, PromptDispatchError> {
+    if raw.chars().any(char::is_control) {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "{prompt_name} '{field_name}' must not contain control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "{prompt_name} '{field_name}' must be a non-empty string."
+        )));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "{prompt_name} '{field_name}' must not exceed {max_chars} characters."
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_brief_text_field<'a>(
+    raw: &'a str,
+    prompt_name: &str,
+) -> Result<&'a str, PromptDispatchError> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "{prompt_name} 'brief_text' must not contain disallowed control characters."
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "{prompt_name} 'brief_text' must be a non-empty string."
+        )));
+    }
+    if trimmed.len() > MAX_PROMPT_BRIEF_TEXT_BYTES {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "{prompt_name} 'brief_text' must not exceed {MAX_PROMPT_BRIEF_TEXT_BYTES} bytes."
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn parse_optional_date(
@@ -181,7 +367,7 @@ Follow this step-by-step workflow:\n\
    - Batch/parallelize initial `search_law` queries across distinct legal angles (statutory regime, controlling case law, administrative/tax/competition/financial/EU doctrine) in a single first round rather than probing one query at a time.\n\
    - Use `mode: \"hybrid\"` for conceptual legal questions and `mode: \"fast\"` for exact article lookups. Filter with `sources` across the 35 public open-data corpora (e.g. `[\"LEGI\", \"CASS\", \"JUDICC\", \"DCE\", \"JADE\", \"CONSTIT\", \"EURLEX\"]`, or specialized sources such as `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`) when appropriate; consult `list_sources` or `dacrel://sources` if unsure of dataset codes.\n\
    - Narrow case-law noise with `decision_date_from` / `decision_date_to` (`YYYY-MM-DD`), `authority_level` (`\"all\"`, `\"published\"`, or `\"landmark\"` for plenary/Bulletin/Lebon/CONSTIT rulings), and `cites` (restricting hits to decisions citing a specific canonical `doc_id` or natural citation like `\"art. 1240 C. civ.\"`).\n\
-   - Inspect the default snippets, inline governing visas (`include_visas: true` by default when `include_contents` is omitted/false), and hydrated `authority` badges (jurisdiction level, formation, publication tier, solution) before hydrating full bodies.\n\
+   - Inspect the default snippets, optional governing visas (pass `include_visas: true` on court hits), and hydrated `authority` badges (jurisdiction level, formation, publication tier, solution) before hydrating full bodies.\n\
 2. **Expand the citation graph early (`get_citations`)**:\n\
    - Before reading dozens of search hits blindly, call `get_citations` on anchor statutory articles and key rulings to map controlling authority:\n\
      * `direction: \"cited_by\"` (accepting `doc_id` or natural `citation`, with `sort_by: \"authority\"` for landmark rulings or `\"recent\"` + optional `date_from` for latest decisions, `per_source_limit` `1..=50` so one prolific court or dataset does not crowd out other sources, and optional `include_fate: true` for deterministic `normative_fate`) to discover controlling jurisprudence and later modifying texts.\n\
@@ -256,7 +442,7 @@ Follow this verification procedure:\n\
 2. **Fetch canonical full text & appellate fate (`get_document` / `search_law`)**:\n\
    - Call `get_document` with the resolved `active_version` `doc_id` (or queried `doc_id`) and `include_fate: true` (especially for court rulings in `JUDILIBRE`, `CAPP`, `DCA`, `DTA`) to read the verbatim wording, provenance, hydrated `authority` badge, and `normative_fate`.\n\
    - For lower-court rulings, inspect `normative_fate.appellate_review`: strictly separate verified `appellate_review` entries (`reviews`) from untyped `higher_court_citations` (mere mentions, not verified appellate review), and **never** interpret `no_recorded_review` as implying the decision was upheld or is final (open-world caveat).\n\
-   - If `check_in_force` returned `unknown` (e.g. for case law or an unconventional reference), call `search_law` (using `date` if `as_of_date` was provided, plus optional `decision_date_from`/`decision_date_to`, `authority_level` `\"all\"|\"published\"|\"landmark\"`, `cites`, and default `include_visas`) to identify candidate `doc_id` records and inspect their `authority` badges, then fetch full canonical texts with `get_document` (`include_fate: true`) or `get_documents_batch`.\n\
+   - If `check_in_force` returned `unknown` (e.g. for case law or an unconventional reference), call `search_law` (using `date` if `as_of_date` was provided, plus optional `decision_date_from`/`decision_date_to`, `authority_level` `\"all\"|\"published\"|\"landmark\"`, `cites`, and optional `include_visas: true`) to identify candidate `doc_id` records and inspect their `authority` badges, then fetch full canonical texts with `get_document` (`include_fate: true`) or `get_documents_batch`.\n\
    - If `get_document` returns `ambiguous` with `candidate_paths`, inspect the versions using `all: true` or specific `path` values.\n\
 3. **Inspect citing and modifying texts (`get_citations`)**:\n\
    - Call `get_citations` with `direction: \"cited_by\"` (accepting `doc_id` or `citation`, with `sort_by: \"authority\"` for landmark rulings or `\"recent\"` for latest decisions, optional `date_from`, `per_source_limit` `1..=50` so one prolific court does not crowd out other sources, and optional `include_fate: true`) to find modifying/repealing statutes and key interpreting decisions (`CASS`, `JUDICC`, `DCE`, `JADE`, `CONSTIT`).\n\
@@ -344,7 +530,7 @@ Follow this step-by-step audit workflow:\n\
    - For every `superseded` statute or provision affected by a reform (or when `compare_from_date` is set), call `diff_versions` (using either `doc_id_a` + `doc_id_b` or `citation` + `date_from`/`date_to`) to obtain word-change stats and the `unified_markdown` redline.\n\
    - Summarize what substantively changed in wording and whether the brief's legal argument still holds.\n\
 3. **Resolve flagged citations, check normative fate & verify verbatim wording (`search_law`, `get_document`, `check_in_force`, `get_citations`, `get_documents_batch`)**:\n\
-   - For `wrong_code`, `abrogated`, or `not_found` hits, check `suggested_citation` or run `search_law` (snippets, `include_visas`, and hydrated `authority` badges are enabled by default; filter with `decision_date_from`/`decision_date_to`, `authority_level` `\"all\"|\"published\"|\"landmark\"`, and `cites`) to identify the right canonical authority.\n\
+   - For `wrong_code`, `abrogated`, or `not_found` hits, check `suggested_citation` or run `search_law` (snippets and hydrated `authority` badges are enabled by default; pass `include_visas: true` for court visas; filter with `decision_date_from`/`decision_date_to`, `authority_level` `\"all\"|\"published\"|\"landmark\"`, and `cites`) to identify the right canonical authority.\n\
    - For decisive statutes and lower-court rulings (`JUDILIBRE`, `CAPP`, `DCA`, `DTA`) relied on by the brief, run `check_in_force`, `get_document`, or `get_citations` (`direction: \"cited_by\"`, `per_source_limit` `1..=50`, optional `date_from`) with `include_fate: true` to inspect `normative_fate` (Conseil constitutionnel QPC review and verified `appellate_review` vs untyped `higher_court_citations`).\n\
    - **Strict open-world caveat**: distinguish verified `appellate_review` entries (`reviews`) from untyped `higher_court_citations` (mere mentions, not verified appellate review), and **never** treat `no_recorded_review` as implying a lower-court decision was upheld or is final.\n\
    - Batch-hydrate decisive texts in one round-trip with `get_documents_batch` (or read `dacrel://doc/{{source}}/{{id}}`) so every correction quotes canonical wording.\n\
@@ -357,6 +543,145 @@ Follow this step-by-step audit workflow:\n\
 
     Ok(json!({
         "description": "Audit a French or EU legal brief using verify_citations and diff_versions with exact canonical provenance and statutory redlines.",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    }))
+}
+
+fn build_quickstart_verify_brief(raw_args: Value) -> Result<Value, PromptDispatchError> {
+    let args: QuickstartVerifyBriefArgs = serde_json::from_value(raw_args).map_err(|e| {
+        PromptDispatchError::InvalidParams(format!("Invalid quickstart_verify_brief arguments: {e}"))
+    })?;
+    let brief_text = match args.brief_text.as_deref() {
+        Some(raw) => validate_brief_text_field(raw, "quickstart_verify_brief")?,
+        None => DEFAULT_QUICKSTART_BRIEF_TEXT,
+    };
+    let as_of_date =
+        parse_optional_date(args.as_of_date, "quickstart_verify_brief", "as_of_date")?;
+    let date_clause = match as_of_date.as_deref() {
+        Some(d) => format!("Date de référence (`as_of_date`) : {d} (passer `as_of_date: \"{d}\"` à `verify_citations`)."),
+        None => "Date de référence : droit en vigueur aujourd'hui.".to_string(),
+    };
+
+    let prompt_text = format!(
+        "Utilise Dacrel (`verify_citations`, puis `diff_versions` pour tout article modifié ou remplacé) pour vérifier toutes les références juridiques de cet extrait de conclusions et produis un tableau de contrôle (🟢/🟠/🔴) avec liens officiels Légifrance :\n\
+\n\
+« {brief_text} »\n\
+\n\
+{date_clause}\n\
+\n\
+Consignes de vérification :\n\
+1. Appelle `verify_citations` en une seule passe avec `text` contenant l'extrait ci-dessus (et `as_of_date` si précisé).\n\
+2. Pour toute référence signalée `superseded` ou `abrogated`, appelle `diff_versions` (si applicable) afin de résumer l'évolution textuelle entre la version citée et la version en vigueur.\n\
+3. Restitue un tableau Markdown : `Statut` (🟢 En vigueur / 🟠 Modifié ou attention / 🔴 Abrogé, annulé, mauvais code ou introuvable), `Référence citée`, `doc_id`, `Dates & état`, `Lien officiel` (`official_url`), `Correction recommandée`.\n\
+4. Rappelle la réserve open-world si `no_recorded_review` apparaît (ne jamais conclure qu'une décision est confirmée ou définitive) et signale toute référence non vérifiée.\n\
+5. Termine par : *Vérifié sur sources officielles via Dacrel (aucune journalisation des requêtes, aucun entraînement IA).*"
+    );
+
+    Ok(json!({
+        "description": "Vérifier les citations d'un projet de conclusions (exemple prêt à l'emploi : art. 1382 C. civ., art. 1240 C. civ., art. L. 1235-3 C. civ.).",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    }))
+}
+
+fn build_quickstart_check_article_date(raw_args: Value) -> Result<Value, PromptDispatchError> {
+    let args: QuickstartCheckArticleDateArgs = serde_json::from_value(raw_args).map_err(|e| {
+        PromptDispatchError::InvalidParams(format!(
+            "Invalid quickstart_check_article_date arguments: {e}"
+        ))
+    })?;
+    let citation = match args.citation.as_deref() {
+        Some(raw) => validate_single_line_field(
+            raw,
+            "quickstart_check_article_date",
+            "citation",
+            MAX_PROMPT_CITATION_CHARS,
+        )?,
+        None => DEFAULT_QUICKSTART_CHECK_CITATION,
+    };
+    let as_of_date = parse_optional_date(
+        args.as_of_date,
+        "quickstart_check_article_date",
+        "as_of_date",
+    )?
+    .unwrap_or_else(|| DEFAULT_QUICKSTART_CHECK_DATE.to_string());
+
+    let prompt_text = format!(
+        "Utilise Dacrel (`check_in_force` avec `include_fate: true` puis `get_document`) pour vérifier quelle version exacte de « {citation} » était en vigueur le {as_of_date} (date des faits), son texte intégral officiel et son évolution ultérieure (notamment `full_timeline`, abrogation, recodification ou annulation `ANNULE`).\n\
+\n\
+Consignes de vérification :\n\
+1. Appelle `check_in_force` avec `citation: \"{citation}\"` (ou `doc_id` si canonique `SOURCE:ID`), `as_of_date: \"{as_of_date}\"`, et `include_fate: true`.\n\
+2. Appelle `get_document` sur le `doc_id` de `active_version` (avec `include_fate: true`) pour lire le texte intégral officiel et la provenance.\n\
+3. Présente clairement : statut à la date demandée (`in_force`/`abrogated`/`superseded`/`not_yet_in_force`), `doc_id` canonique, dates de version (`date_start`/`date_end`), état actuel connu via `full_timeline`, `normative_fate` (QPC ou `appellate_review` vérifié ; réserve open-world sur `no_recorded_review`), et lien officiel Légifrance (`official_url`).\n\
+4. Termine par : *Vérifié sur sources officielles via Dacrel (aucune journalisation des requêtes, aucun entraînement IA).*"
+    );
+
+    Ok(json!({
+        "description": "Vérifier un article en vigueur à une date passée (exemple prêt à l'emploi : Article 1134 du Code civil au 2015-06-01).",
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": prompt_text
+                }
+            }
+        ]
+    }))
+}
+
+fn build_quickstart_diff_versions(raw_args: Value) -> Result<Value, PromptDispatchError> {
+    let args: QuickstartDiffVersionsArgs = serde_json::from_value(raw_args).map_err(|e| {
+        PromptDispatchError::InvalidParams(format!(
+            "Invalid quickstart_diff_versions arguments: {e}"
+        ))
+    })?;
+    let citation = match args.citation.as_deref() {
+        Some(raw) => validate_single_line_field(
+            raw,
+            "quickstart_diff_versions",
+            "citation",
+            MAX_PROMPT_CITATION_CHARS,
+        )?,
+        None => DEFAULT_QUICKSTART_DIFF_CITATION,
+    };
+    let date_from = parse_optional_date(args.date_from, "quickstart_diff_versions", "date_from")?
+        .unwrap_or_else(|| DEFAULT_QUICKSTART_DIFF_FROM_DATE.to_string());
+    let date_to = parse_optional_date(args.date_to, "quickstart_diff_versions", "date_to")?
+        .unwrap_or_else(|| DEFAULT_QUICKSTART_DIFF_TO_DATE.to_string());
+    if date_from > date_to {
+        return Err(PromptDispatchError::InvalidParams(format!(
+            "quickstart_diff_versions 'date_from' ({date_from}) must be on or before 'date_to' ({date_to})."
+        )));
+    }
+
+    let prompt_text = format!(
+        "Utilise Dacrel (`diff_versions`) pour comparer la rédaction de « {citation} » entre le {date_from} et le {date_to}, affiche le diff mot à mot et résume les changements juridiques clés avec liens officiels.\n\
+\n\
+Consignes :\n\
+1. Appelle `diff_versions` avec `citation: \"{citation}\"`, `date_from: \"{date_from}\"`, `date_to: \"{date_to}\"`.\n\
+2. Affiche le `unified_markdown` retourné et les statistiques de modification.\n\
+3. Résume de façon concrète l'impact pratique des modifications, en citant les deux `doc_id` comparés, leurs dates d'effet, leur état juridique et leurs liens officiels (`official_url`).\n\
+4. Termine par : *Vérifié sur sources officielles via Dacrel (aucune journalisation des requêtes, aucun entraînement IA).*"
+    );
+
+    Ok(json!({
+        "description": "Comparer deux versions d'un article avant/après réforme (exemple prêt à l'emploi : Article L. 1235-3 du Code du travail entre 2017-01-01 et 2018-01-01).",
         "messages": [
             {
                 "role": "user",
