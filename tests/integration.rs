@@ -1741,9 +1741,9 @@ async fn stdio_full_lifecycle_and_all_four_tools() {
     let search_text = search_resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(search_text.contains("LEGI:LEGIARTI000032041571"));
     assert!(search_text.contains("Article 1240 — Code civil"));
-    assert_eq!(
-        search_resp["result"]["structuredContent"]["results"][0]["provenance"]["archive"],
-        "LEGI_20261116-104909.tar.gz"
+    assert!(
+        search_resp["result"].get("structuredContent").is_none(),
+        "search_law must omit duplicate structuredContent"
     );
     assert!(search_text.contains("Tout fait quelconque de l'homme"));
 
@@ -2691,11 +2691,10 @@ async fn get_documents_batch_mixed_statuses_and_validation() {
     assert_eq!(resp["result"]["isError"], false);
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("4 item(s): 1 ok, 1 not_found, 1 ambiguous, 1 error"));
-    assert!(!text.contains("Billing:"), "billing boilerplate stays in structuredContent");
-    assert_eq!(resp["result"]["structuredContent"]["request_id"], "req_batch_01");
-    assert_eq!(
-        resp["result"]["structuredContent"]["billing"]["credits_charged_micro"],
-        500
+    assert!(!text.contains("Billing:"), "billing boilerplate omitted from agent text");
+    assert!(
+        resp["result"].get("structuredContent").is_none(),
+        "get_documents_batch must omit duplicate structuredContent"
     );
     assert!(text.contains("[#0] LEGI:LEGIARTI000032041571 — status: ok"));
     assert!(text.contains("Tout fait quelconque de l'homme"));
@@ -4033,7 +4032,10 @@ async fn account_balance_official_url_kind_headers_and_dataset_info_parity() {
     let search_json: Value = search_http.json().await.unwrap();
     let search_text = search_json["result"]["content"][0]["text"].as_str().unwrap();
     assert!(search_text.contains("kind: ARTICLE"));
-    assert!(search_text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"));
+    assert!(
+        !search_text.contains("official_url:"),
+        "search_law hits omit official_url to save tokens (get_document still includes it)"
+    );
     assert!(!search_text.contains("Rate limit:"), "rate-limit boilerplate stays out of agent text");
     assert_eq!(
         mock_state.last_request().unwrap().request_id.as_deref(),
@@ -4131,21 +4133,7 @@ async fn account_balance_official_url_kind_headers_and_dataset_info_parity() {
     assert!(bal_text.contains("- search_fast: 2 credits"), "{bal_text}");
     assert!(bal_text.contains("- search_hybrid: 6 credits"), "{bal_text}");
     assert!(!bal_text.contains("micro"), "{bal_text}");
-    let structured = &bal_json["result"]["structuredContent"];
-    assert_eq!(
-        structured["in_credits"],
-        json!({
-            "balance": "1999.7",
-            "search_fast": "2",
-            "search_hybrid": "6",
-            "lookup": "1",
-            "content_hydration_per_doc": "1",
-            "graph": "2",
-            "sources": "0",
-            "used_30d": "10"
-        })
-    );
-    assert_eq!(structured["balance_micro"], 9998500);
+    assert!(bal_json["result"].get("structuredContent").is_none());
     assert!(bal_text.contains("- total_requests: 42"), "{bal_text}");
     assert!(bal_text.contains("- total_credits: 10 credits"), "{bal_text}");
     assert!(!bal_text.contains("Rate limit:"));
@@ -6202,23 +6190,29 @@ async fn search_law_snippets_default_override_legacy_fallback_and_structured_con
     assert!(text.contains("Article 1240 — Code civil"));
     assert!(text.contains("state: VIGUEUR"));
     assert!(text.contains("snippet: Tout fait quelconque de l'homme"));
-    assert!(text.contains("highlights: cause à autrui un dommage | faute"));
-    assert!(text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"));
-    assert_eq!(
-        resp["result"]["structuredContent"]["results"][0]["doc_id"],
-        "LEGI:LEGIARTI000032041571"
+    assert!(
+        !text.contains("highlights:"),
+        "highlights already present in snippet must be dropped as redundant:\n{text}"
     );
     assert!(
-        resp["result"]["structuredContent"]["results"][0]["snippet"]
-            .as_str()
-            .unwrap()
-            .contains("dommage")
+        !text.contains("official_url:"),
+        "search_law hits omit official_url to reduce token overhead:\n{text}"
+    );
+    assert!(
+        text.contains("Attribution: Source : DILA — Légifrance (LEGI), Licence Ouverte 2.0\n"),
+        "search_law should emit deduplicated Attribution footer:\n{text}"
+    );
+    assert!(
+        resp["result"].get("structuredContent").is_none(),
+        "search_law must omit duplicate structuredContent"
     );
 
     let last = mock_state.last_request().unwrap();
     let req_body = last.body.unwrap();
     assert_eq!(req_body["include_snippets"], true);
     assert_eq!(req_body["snippet_max_chars"], 320);
+    assert_eq!(req_body["limit"], 5);
+    assert_eq!(req_body["include_visas"], false);
 
     // 2. Explicit include_snippets=false suppresses snippets
     let resp_no_snip = server
@@ -6363,8 +6357,7 @@ async fn verify_citations_end_to_end_text_and_list_modes_and_validation() {
     assert!(text.contains("superseded_by: LEGI:LEGIARTI000032041571"));
     assert!(text.contains("[wrong_code] article L. 1235-3 du code civil"));
     assert!(text.contains("suggested_citation: article L. 1235-3 du code du travail"));
-    assert_eq!(resp["result"]["structuredContent"]["summary"]["wrong_code"], 1);
-    assert_eq!(resp["result"]["structuredContent"]["summary"]["clean"], false);
+    assert!(resp["result"].get("structuredContent").is_none());
 
     let last = mock_state.last_request().unwrap();
     assert_eq!(last.method, "POST");
@@ -6395,7 +6388,7 @@ async fn verify_citations_end_to_end_text_and_list_modes_and_validation() {
     let brief_out = resp_text["result"]["content"][0]["text"].as_str().unwrap();
     assert!(brief_out.contains("Citation verification report (2 citation(s))"));
     assert!(brief_out.contains("[wrong_code] article L. 1235-3 du code civil"));
-    assert!(resp_text["result"]["structuredContent"].is_object());
+    assert!(resp_text["result"].get("structuredContent").is_none());
 
     // 3. Local validation errors (-32602) without hitting upstream
     let count_before = mock_state.recorded.lock().unwrap().len();
@@ -6462,8 +6455,7 @@ async fn diff_versions_end_to_end_citation_and_doc_id_modes_and_validation() {
     assert!(text.contains("Status: changed"));
     assert!(text.contains("Word changes: 120 -> 126 (+10 / -4, 11.7% changed)"));
     assert!(text.contains("~~déterminante~~ **dont l'importance est déterminante**"));
-    assert_eq!(resp["result"]["structuredContent"]["identical"], false);
-    assert_eq!(resp["result"]["structuredContent"]["stats"]["words_added"], 10);
+    assert!(resp["result"].get("structuredContent").is_none());
 
     let last = mock_state.last_request().unwrap();
     assert_eq!(last.method, "POST");
@@ -6493,10 +6485,13 @@ async fn diff_versions_end_to_end_citation_and_doc_id_modes_and_validation() {
         .response
         .unwrap();
     assert_eq!(resp_pair["result"]["isError"], false);
-    assert_eq!(
-        resp_pair["result"]["structuredContent"]["from"]["doc_id"],
-        "LEGI:LEGIARTI000032040787"
+    assert!(
+        resp_pair["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("LEGI:LEGIARTI000032040787")
     );
+    assert!(resp_pair["result"].get("structuredContent").is_none());
 
     // 3. Hidden source 403 surfaces cleanly as tool error without structuredContent
     let resp_403 = server
@@ -6728,7 +6723,7 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
     assert!(instructions.contains("audit_legal_brief"));
     assert!(instructions.contains("mode:\"hybrid\""));
     assert!(instructions.contains("get_documents_batch"));
-    assert!(instructions.contains("never rely on snippets alone"));
+    assert!(instructions.contains("when snippets omit the decisive clause"));
     assert!(instructions.contains("Cover all legal issues"));
 
     // 2. prompts/get audit_legal_brief
@@ -6792,7 +6787,7 @@ async fn search_law_include_visas_defaults_rendering_and_structured_content() {
     let client = ApiClient::new(&api_url, Duration::from_secs(10)).unwrap();
     let server = McpServer::new(client);
 
-    // 1. tools/list advertises include_visas (boolean, default true) on search_law
+    // 1. tools/list advertises include_visas (boolean, default false) on search_law
     let tools_resp = server
         .handle_payload(
             json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
@@ -6809,12 +6804,10 @@ async fn search_law_include_visas_defaults_rendering_and_structured_content() {
         .expect("search_law tool definition");
     let visa_prop = &search_tool["inputSchema"]["properties"]["include_visas"];
     assert_eq!(visa_prop["type"], "boolean");
-    assert_eq!(visa_prop["default"], true);
+    assert_eq!(visa_prop["default"], false);
 
-    // 2. Default search_law (include_contents omitted) sends include_visas=true, renders concise
-    // Visas: line (title + doc_id, falling back to doc_id when title missing), and preserves
-    // cited_authorities in structuredContent!
-    let res = server
+    // 2. Default search_law sends include_visas=false, limit=5, snippet_max_chars=300
+    let res_default = server
         .handle_payload(
             json!({
                 "jsonrpc": "2.0",
@@ -6830,27 +6823,23 @@ async fn search_law_include_visas_defaults_rendering_and_structured_content() {
         .await
         .response
         .unwrap();
-    assert_eq!(res["result"]["isError"], false);
-    let text = res["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(res_default["result"]["isError"], false);
+    let text_default = res_default["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        text.contains("Visas: Article 1240 — Code civil (LEGI:LEGIARTI000032041571) | LEGI:LEGIARTI000032041565"),
-        "expected concise Visas line in text output, got:\n{text}"
+        !text_default.contains("Visas:"),
+        "Visas line must not appear by default when include_visas omitted:\n{text_default}"
     );
-    let structured_visas = res["result"]["structuredContent"]["results"][0]["cited_authorities"]
-        .as_array()
-        .expect("cited_authorities preserved in structuredContent");
-    assert_eq!(structured_visas.len(), 2);
-    assert_eq!(structured_visas[0]["doc_id"], "LEGI:LEGIARTI000032041571");
-    assert_eq!(structured_visas[0]["title"], "Article 1240 — Code civil");
-    assert_eq!(structured_visas[1]["doc_id"], "LEGI:LEGIARTI000032041565");
+    assert!(res_default["result"].get("structuredContent").is_none());
 
     let recorded = mock_state.recorded.lock().unwrap().clone();
     let sent_default = recorded.last().unwrap().body.as_ref().unwrap();
     assert_eq!(sent_default["include_snippets"], true);
-    assert_eq!(sent_default["include_visas"], true);
+    assert_eq!(sent_default["snippet_max_chars"], 180);
+    assert_eq!(sent_default["limit"], 5);
+    assert_eq!(sent_default["include_visas"], false);
 
-    // 3. Explicit include_visas: false disables visas cleanly
-    let res_off = server
+    // 3. Explicit include_visas: true enables visas cleanly
+    let res_on = server
         .handle_payload(
             json!({
                 "jsonrpc": "2.0",
@@ -6858,7 +6847,7 @@ async fn search_law_include_visas_defaults_rendering_and_structured_content() {
                 "method": "tools/call",
                 "params": {
                     "name": "search_law",
-                    "arguments": { "query": "cass_visas_query", "include_visas": false }
+                    "arguments": { "query": "cass_visas_query", "include_visas": true }
                 }
             }),
             Some("tok_visas_2"),
@@ -6866,18 +6855,13 @@ async fn search_law_include_visas_defaults_rendering_and_structured_content() {
         .await
         .response
         .unwrap();
-    assert_eq!(res_off["result"]["isError"], false);
-    let text_off = res_off["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(res_on["result"]["isError"], false);
+    let text_on = res_on["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
-        !text_off.contains("Visas:"),
-        "Visas line must not appear when include_visas=false:\n{text_off}"
+        text_on.contains("Visas: Article 1240 — Code civil (LEGI:LEGIARTI000032041571) | LEGI:LEGIARTI000032041565"),
+        "expected concise Visas line when include_visas=true, got:\n{text_on}"
     );
-    assert!(
-        res_off["result"]["structuredContent"]["results"][0]
-            .get("cited_authorities")
-            .is_none()
-    );
-    let sent_off = mock_state
+    let sent_on = mock_state
         .recorded
         .lock()
         .unwrap()
@@ -6886,7 +6870,7 @@ async fn search_law_include_visas_defaults_rendering_and_structured_content() {
         .body
         .clone()
         .unwrap();
-    assert_eq!(sent_off["include_visas"], false);
+    assert_eq!(sent_on["include_visas"], true);
 
     // 4. include_contents: true does not force include_visas unless explicitly requested
     let _res_contents = server
@@ -7686,10 +7670,7 @@ async fn precision_filters_and_include_fate_end_to_end() {
             text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 2"),
             "{tool} missing Normative Fate line: {text}"
         );
-        assert_eq!(
-            resp["result"]["structuredContent"]["normative_fate"]["status"],
-            "unconstitutional"
-        );
+        assert!(resp["result"].get("structuredContent").is_none());
     }
 
     let log = captured.lock().unwrap();
@@ -7961,10 +7942,7 @@ async fn per_source_limit_authority_badges_and_appellate_fate_end_to_end() {
     assert!(rev_text.contains("Verified appellate review: JUDICC:65eacc6681289f00087e6e1c"));
     assert!(rev_text.contains("mirrors: CASS:JURITEXT000049123456"));
     assert!(rev_text.contains("Higher-court citation (untyped mention, not verified as appellate review): CASS:JURITEXT000049999999"));
-    assert_eq!(
-        rev_resp["result"]["structuredContent"]["normative_fate"]["appellate_review"]["status"],
-        "reversed"
-    );
+    assert!(rev_resp["result"].get("structuredContent").is_none());
 
     let unrev_resp = server
         .handle_payload(
@@ -9076,15 +9054,8 @@ async fn diff_versions_409_ambiguous_lookup_preserves_candidate_paths() {
     assert!(text.contains("HTTP 409"), "{text}");
     assert!(text.contains("legi/2016/code_civil/AMBIGUOUS_DIFF.xml"), "{text}");
     assert!(text.contains("legi/2020/code_civil/AMBIGUOUS_DIFF.xml"), "{text}");
-    assert_eq!(resp["result"]["structuredContent"]["status"], "ambiguous");
-    assert_eq!(
-        resp["result"]["structuredContent"]["candidate_paths"],
-        json!([
-            "legi/2016/code_civil/AMBIGUOUS_DIFF.xml",
-            "legi/2020/code_civil/AMBIGUOUS_DIFF.xml"
-        ])
-    );
-    assert_eq!(resp["result"]["structuredContent"]["request_id"], "req_diff_409");
+    assert!(text.contains("X-Request-Id: req_diff_409"), "{text}");
+    assert!(resp["result"].get("structuredContent").is_none());
 }
 
 #[tokio::test]
@@ -9149,7 +9120,7 @@ async fn verify_citations_zero_extracted_never_claims_clean_and_get_citations_fo
         nf_text.contains("not found in the indexed citation graph"),
         "{nf_text}"
     );
-    assert_eq!(nf_resp["result"]["structuredContent"]["found"], false);
+    assert!(nf_resp["result"].get("structuredContent").is_none());
 
     // 3. get_citations with date_from when sort_by is absent in gateway response
     let df_resp = server
@@ -10408,7 +10379,7 @@ async fn gateway_parity_verify_batch_fate_and_graph_snippets_end_to_end() {
     assert!(text.contains("fate_checked=1 | adverse_fate=1 | fate_skipped_cap=1"));
     assert!(text.contains("adverse_fate: true"));
     assert!(text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 3"));
-    assert_eq!(resp["result"]["structuredContent"]["summary"]["adverse_fate"], 1);
+    assert!(resp["result"].get("structuredContent").is_none());
     let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
     assert_eq!(path, "/v1/verify");
     assert_eq!(sent["include_fate"], true);
@@ -10462,10 +10433,7 @@ async fn gateway_parity_verify_batch_fate_and_graph_snippets_end_to_end() {
     let text = resp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 2"));
     assert!(text.contains("2019-823 QPC"));
-    assert_eq!(
-        resp["result"]["structuredContent"]["results"][0]["normative_fate"]["status"],
-        "unconstitutional"
-    );
+    assert!(resp["result"].get("structuredContent").is_none());
     let (path, sent) = recorded.lock().unwrap().last().unwrap().clone();
     assert_eq!(path, "/v1/documents/batch");
     assert_eq!(sent["include_fate"], true);
@@ -10608,8 +10576,12 @@ async fn ergonomics_prefix_inference_fail_soft_batch_benign_date_and_hydration_n
         "fast"
     );
     assert_eq!(
+        search_tool["inputSchema"]["properties"]["limit"]["default"],
+        5
+    );
+    assert_eq!(
         search_tool["inputSchema"]["properties"]["snippet_max_chars"]["default"],
-        600
+        180
     );
 
     // 2. search_law with include_contents omitted/false appends hydration footer; include_contents=true does not.
@@ -10801,19 +10773,7 @@ async fn ergonomics_prefix_inference_fail_soft_batch_benign_date_and_hydration_n
     assert_eq!(sent_batch_items.len(), 2);
     assert_eq!(sent_batch_items[0]["doc_id"], "LEGI:LEGIARTI000032041571");
     assert_eq!(sent_batch_items[1]["doc_id"], "JADE:CETATEXT000049999999");
-
-    let results = batch_resp["result"]["structuredContent"]["results"]
-        .as_array()
-        .unwrap();
-    assert_eq!(results.len(), 4);
-    assert_eq!(results[0]["index"], 0);
-    assert_eq!(results[0]["status"], "ok");
-    assert_eq!(results[1]["index"], 1);
-    assert_eq!(results[1]["status"], "error");
-    assert_eq!(results[2]["index"], 2);
-    assert_eq!(results[2]["status"], "ok");
-    assert_eq!(results[3]["index"], 3);
-    assert_eq!(results[3]["status"], "error");
+    assert!(batch_resp["result"].get("structuredContent").is_none());
 
     // 5. Restricted sources (CCDOC / HUDOC) remain strictly fail-closed in get_documents_batch!
     let count_before_restricted = mock_state.recorded.lock().unwrap().len();
@@ -10995,11 +10955,37 @@ async fn crfpa_mode_normalization_ce_alias_422_hint_and_max_body_chars_dispositi
             && !long_text.contains("Moyen produit par le cabinet Z"),
         "{long_text}"
     );
-    // structuredContent preserves full upstream body untouched
-    let raw_body = long_resp["result"]["structuredContent"]["documents"][0]["body"]
+    // No duplicate structuredContent -> unbounded full body never leaks on the wire
+    assert!(long_resp["result"].get("structuredContent").is_none());
+
+    // Default get_document (max_body_chars omitted) enforces 6,000-char default cap cleanly
+    let default_long_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1031,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_document",
+                    "arguments": { "doc_id": "CASS:LONG_RULING" }
+                }
+            }),
+            Some("tok_crfpa"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(default_long_resp["result"]["isError"], false);
+    assert!(default_long_resp["result"].get("structuredContent").is_none());
+    let default_long_text = default_long_resp["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(raw_body.contains("Moyen produit par le cabinet Z"));
+    assert!(
+        default_long_text.contains("PAR CES MOTIFS : REJETTE le pourvoi")
+            && default_long_text.contains("[TRUNCATED:")
+            && !default_long_text.contains("Moyen produit par le cabinet Z"),
+        "{default_long_text}"
+    );
 
     // 4. get_documents_batch with max_body_chars applies dispositif-preserving truncation per item
     let batch_long = server

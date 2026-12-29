@@ -21,9 +21,24 @@ const MAX_SOURCE_LIST_ITEMS: usize = 64;
 const MAX_DOC_ID_PART_CHARS: usize = 256;
 const MAX_LOOKUP_PATH_CHARS: usize = 1024;
 const MIN_SNIPPET_MAX_CHARS: u32 = 80;
+const DEFAULT_SNIPPET_MAX_CHARS: u32 = 180;
 const MAX_SNIPPET_MAX_CHARS: u32 = 2000;
+const DEFAULT_SEARCH_LIMIT: u32 = 5;
 const MIN_BODY_MAX_CHARS: usize = 500;
+const DEFAULT_BODY_MAX_CHARS: usize = 2_500;
+const DEFAULT_BATCH_TOTAL_CHARS: usize = 6_000;
+const MIN_BATCH_PER_ITEM_DEFAULT_CHARS: usize = 800;
 const MAX_BODY_MAX_CHARS: usize = 100_000;
+
+/// Compute the default per-document character cap for `get_documents_batch` so multi-doc
+/// batches stay within `DEFAULT_BATCH_TOTAL_CHARS` while preserving at least
+/// `MIN_BATCH_PER_ITEM_DEFAULT_CHARS` per item (and never exceeding `DEFAULT_BODY_MAX_CHARS`).
+fn default_batch_body_max_chars(item_count: usize) -> usize {
+    let n = item_count.max(1);
+    (DEFAULT_BATCH_TOTAL_CHARS / n)
+        .max(MIN_BATCH_PER_ITEM_DEFAULT_CHARS)
+        .min(DEFAULT_BODY_MAX_CHARS)
+}
 /// Maximum pre-allocated initial capacity for formatted tool output strings (256 KiB),
 /// preventing OOM amplification when an upstream payload contains many tiny JSON entries.
 const MAX_FORMAT_INITIAL_CAPACITY: usize = 256 * 1024;
@@ -53,6 +68,18 @@ fn tool_ok(text: String, structured: Value) -> ToolExecutionResult {
     ToolExecutionResult {
         text,
         structured_content: Some(ensure_structured_object(structured)),
+        is_error: false,
+        is_unauthorized: false,
+    }
+}
+
+/// Return a text-only MCP tool result without duplicating the payload in `structuredContent`.
+/// Used by prose-heavy tools (`search_law`, `get_document`, `get_documents_batch`) so the
+/// model context never pays twice for the same snippets or full document bodies.
+fn tool_ok_text(text: String) -> ToolExecutionResult {
+    ToolExecutionResult {
+        text,
+        structured_content: None,
         is_error: false,
         is_unauthorized: false,
     }
@@ -92,7 +119,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "search_law",
             "title": "Search French & EU Law",
-            "description": "Search French & EU law (droit français & UE): Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS/Judilibre), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU across 35 official open-data corpora. Returns titles, legal state, partial snippets, governing visas, and authority badges by default; hydrate decisive doc_ids in full via get_documents_batch (or get_document) before citing, or set include_contents=true only on narrow queries (limit <= 5).",
+            "description": "Search 35 French & EU corpora: Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU. Returns titles, state, and snippets; hydrate decisive doc_ids via get_documents_batch before citing.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -102,86 +129,86 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096,
-                        "description": "Natural language legal query, keywords, or exact legal citation (e.g. 'responsabilité délictuelle article 1240 code civil')."
+                        "description": "Legal query, keywords, or citation."
                     },
                     "mode": {
                         "type": "string",
                         "enum": ["fast", "hybrid"],
                         "default": "fast",
-                        "description": "Retrieval mode: 'fast' (default; keyword and exact article/case-number lookups) or 'hybrid' (adds neural/semantic reranking — strongly recommended for conceptual, doctrinal, or multi-issue legal questions)."
+                        "description": "'fast' (exact/keyword) or 'hybrid' (semantic reranking for conceptual/multi-issue questions)."
                     },
                     "date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional temporal anchor in YYYY-MM-DD format to filter legal texts in force at that date (alias: 'as_of_date')."
+                        "description": "In-force date filter (YYYY-MM-DD; alias: as_of_date)."
                     },
                     "as_of_date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional alias for 'date' in YYYY-MM-DD format to filter legal texts in force at that date."
+                        "description": "Alias for date (YYYY-MM-DD)."
                     },
                     "decision_date_from": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional inclusive lower bound on decision/publication date in YYYY-MM-DD format. Composes AND with 'date'; undated documents are excluded when set."
+                        "description": "Min decision/publication date (YYYY-MM-DD)."
                     },
                     "decision_date_to": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional inclusive upper bound on decision/publication date in YYYY-MM-DD format (must be >= decision_date_from when both are set). Composes AND with 'date'; undated documents are excluded when set."
+                        "description": "Max decision/publication date (YYYY-MM-DD)."
                     },
                     "authority_level": {
                         "type": "string",
                         "enum": ["all", "published", "landmark"],
                         "default": "all",
-                        "description": "Optional judicial authority filter: 'all' (default, no filter), 'published' (published/Bulletin/Lebon/CONSTIT rulings), or 'landmark' (plenary formations such as Assemblée plénière, Chambre mixte, Conseil d'État Assemblée/Section, and CONSTIT)."
+                        "description": "Judicial authority filter: all, published (Bulletin/Lebon/CONSTIT), or landmark (plenary/CONSTIT)."
                     },
                     "cites": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 512,
-                        "description": "Optional citation filter restricting results to documents that cite the given canonical doc_id (e.g. 'LEGI:LEGIARTI000032041571') or natural legal citation (e.g. 'art. 1240 C. civ.')."
+                        "description": "Filter to docs citing this doc_id or citation."
                     },
                     "sources": {
                         "type": "array",
                         "maxItems": 64,
                         "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                        "description": "Optional allowlist of dataset source codes to search (e.g. ['LEGI', 'CASS', 'JADE', 'DCE', 'BOFIP', 'EURLEX'] — use JADE/DCE for Conseil d'État). Use list_sources to discover available codes."
+                        "description": "Source allowlist (e.g. ['LEGI','CASS','JADE','DCE','BOFIP','EURLEX'])."
                     },
                     "exclude": {
                         "type": "array",
                         "maxItems": 64,
                         "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                        "description": "Optional list of dataset source codes to exclude from search results (e.g. ['SPPART', 'SPPRO'])."
+                        "description": "Source codes to exclude."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50,
-                        "default": 10,
-                        "description": "Maximum number of ranked hits to return (1 to 50, default 10)."
+                        "default": 5,
+                        "description": "Max hits (1-50, default 5)."
                     },
                     "include_contents": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, hydrate returned hits with full canonical text bodies and archive provenance (prefer get_documents_batch for selective hydration after searching to avoid oversized payloads)."
+                        "description": "Return bounded inline bodies (prefer get_documents_batch for full text)."
                     },
                     "include_snippets": {
                         "type": "boolean",
                         "default": true,
-                        "description": "When true (default when include_contents is false/omitted), return canonical title, state, kind, and query-relevant snippet/highlights without full bodies."
+                        "description": "Return query-relevant snippets (default true)."
                     },
                     "snippet_max_chars": {
                         "type": "integer",
                         "minimum": 80,
                         "maximum": 2000,
-                        "default": 600,
-                        "description": "Maximum snippet length in characters when include_snippets is enabled (80 to 2000, default 600)."
+                        "default": 180,
+                        "description": "Max snippet chars (80-2000, default 180)."
                     },
                     "include_visas": {
                         "type": "boolean",
-                        "default": true,
-                        "description": "When true (default when include_contents is false/omitted), attach up to 5 inline governing cited authorities (visas) on court/ruling hits (official URLs included in structuredContent)."
+                        "default": false,
+                        "description": "Attach up to 5 governing cited authorities (visas) on court hits."
                     }
                 }
             },
@@ -195,7 +222,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_document",
             "title": "Get Legal Document",
-            "description": "Fetch a canonical French or EU legal document record (title, full text body, effective dates, legal state, and archive provenance) by either 'doc_id' shorthand (e.g. 'LEGI:LEGIARTI000032041571') OR ('source' + 'id'). If multiple versions match the ID, surfaces candidate_paths so you can disambiguate with 'path' or set 'all' to true.",
+            "description": "Fetch a canonical French/EU legal document by doc_id (SOURCE:ID) or source+id. Surfaces candidate_paths if ambiguous.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -203,38 +230,39 @@ pub fn list_tool_definitions() -> Vec<Value> {
                     "doc_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'). Provide either 'doc_id' OR both 'source' and 'id'."
+                        "description": "Canonical SOURCE:ID (e.g. LEGI:LEGIARTI000032041571)."
                     },
                     "source": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Dataset source code (e.g. 'LEGI', 'CASS', 'JORF', 'EURLEX'). Required when 'doc_id' is omitted."
+                        "description": "Source code (when doc_id omitted)."
                     },
                     "id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Canonical document identifier within the source (e.g. 'LEGIARTI000032041571'). Required when 'doc_id' is omitted."
+                        "description": "Document ID within source (when doc_id omitted)."
                     },
                     "path": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Optional canonical archive member path used to disambiguate when multiple versions share the same ID."
+                        "description": "Archive path to disambiguate versions."
                     },
                     "all": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, return all matching document versions/paths instead of an ambiguous disambiguation list."
+                        "description": "Return all matching versions."
                     },
                     "include_fate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, compute deterministic normative_fate (QPC constitutional review, supreme-court citations, and verified appellate review (appellate_review) vs untyped higher_court_citations; open-world rule: no_recorded_review does not imply upheld or final)."
+                        "description": "Include normative_fate (QPC & verified appellate review; no_recorded_review != upheld)."
                     },
                     "max_body_chars": {
                         "type": "integer",
                         "minimum": 500,
                         "maximum": 100000,
-                        "description": "Optional character cap on the returned document body (500 to 100000; omitted returns full text). When a long court ruling exceeds the cap, preserves the opening facts/reasoning together with the operative dispositif (PAR CES MOTIFS / DECIDE) instead of blindly truncating the tail."
+                        "default": 2500,
+                        "description": "Body char cap (500-100000, default 2500; preserves operative dispositif)."
                     }
                 }
             },
@@ -248,7 +276,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_documents_batch",
             "title": "Batch Get Legal Documents",
-            "description": "Fetch 1 to 25 canonical French or EU legal documents in a single round-trip. Each item accepts either 'doc_id' (SOURCE:ID) or ('source' + 'id'), returning per-item ok, not_found, ambiguous (with candidate_paths), or error results.",
+            "description": "Fetch 1-25 canonical legal documents in one call (doc_id or source+id per item).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -258,49 +286,30 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 25,
-                        "description": "Ordered list of 1 to 25 lookup targets. Each entry must provide either 'doc_id' (SOURCE:ID) or both 'source' and 'id'.",
+                        "description": "1-25 lookup targets (doc_id or source+id).",
                         "items": {
                             "type": "object",
                             "additionalProperties": false,
                             "properties": {
-                                "doc_id": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571')."
-                                },
-                                "source": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "description": "Dataset source code (e.g. 'LEGI', 'CASS', 'JORF', 'EURLEX'). Required when 'doc_id' is omitted."
-                                },
-                                "id": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "description": "Canonical document identifier within the source. Required when 'doc_id' is omitted."
-                                },
-                                "path": {
-                                    "type": "string",
-                                    "minLength": 1,
-                                    "description": "Optional canonical archive member path used to disambiguate multiple versions."
-                                },
-                                "all": {
-                                    "type": "boolean",
-                                    "default": false,
-                                    "description": "When true, return all matching document versions/paths for this item."
-                                }
+                                "doc_id": { "type": "string", "minLength": 1 },
+                                "source": { "type": "string", "minLength": 1 },
+                                "id": { "type": "string", "minLength": 1 },
+                                "path": { "type": "string", "minLength": 1 },
+                                "all": { "type": "boolean", "default": false }
                             }
                         }
                     },
                     "include_fate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, compute deterministic normative_fate for returned documents (up to gateway's per-batch cap: Conseil constitutionnel QPC review for statutes and verified appellate review (appellate_review) vs untyped higher_court_citations for lower-court rulings; no_recorded_review does not imply upheld or final)."
+                        "description": "Include normative_fate (QPC & verified appellate review; no_recorded_review != upheld)."
                     },
                     "max_body_chars": {
                         "type": "integer",
                         "minimum": 500,
                         "maximum": 100000,
-                        "description": "Optional character cap per returned document body (500 to 100000; omitted returns full text). When a long court ruling exceeds the cap, preserves the opening facts/reasoning together with the operative dispositif (PAR CES MOTIFS / DECIDE) instead of blindly truncating the tail."
+                        "default": 2500,
+                        "description": "Per-doc body char cap (500-100000, default min(2500, max(800, 6000/items)); preserves dispositif)."
                     }
                 }
             },
@@ -314,7 +323,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_citations",
             "title": "Traverse Legal Citations",
-            "description": "Traverse the legal citation graph for a canonical doc_id or natural citation to list texts it cites ('cites') or authorities citing it ('cited_by'), with sort_by ('authority'|'recent'), date/date_from, and sources/exclude filters. Read-only, billed at 2 credits (10,000 micro) per call. Returns up to limit edges (1-100, default 25; optional per_source_limit 1-50 for 'cited_by'), returning an empty list when no indexed citation exists (open-world: unindexed citations are omitted, not asserted absent). Optional enrichments: include_titles (default true), include_snippets (default false, bounded by snippet_max_chars 80-2000), and include_fate (default false, 'cited_by' only, adds deterministic QPC/appellate normative_fate).",
+            "description": "Traverse citation graph ('cites' or 'cited_by') for a doc_id or citation (2 credits; open-world). Supports sort_by, date/date_from, sources/exclude, per_source_limit, snippets, and include_fate.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -323,86 +332,86 @@ pub fn list_tool_definitions() -> Vec<Value> {
                     "doc_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'). Provide either 'doc_id' OR 'citation'."
+                        "description": "Canonical SOURCE:ID (or use citation)."
                     },
                     "citation": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 512,
-                        "description": "Natural French or EU legal citation (e.g. 'art. 1240 C. civ.', 'Article L1235-3 du Code du travail') or logical_id. Provide either 'doc_id' OR 'citation'."
+                        "description": "Natural citation (e.g. 'art. 1240 C. civ.')."
                     },
                     "direction": {
                         "type": "string",
                         "enum": ["cites", "cited_by"],
-                        "description": "Graph traversal direction: 'cites' (outgoing references) or 'cited_by' (incoming citations)."
+                        "description": "'cites' (outgoing) or 'cited_by' (incoming)."
                     },
                     "date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional temporal anchor in YYYY-MM-DD format (alias: 'as_of_date')."
+                        "description": "Temporal anchor (YYYY-MM-DD; alias: as_of_date)."
                     },
                     "as_of_date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional alias for 'date' in YYYY-MM-DD format."
+                        "description": "Alias for date (YYYY-MM-DD)."
                     },
                     "date_from": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional lower-bound publication date in YYYY-MM-DD format for incoming citations ('cited_by')."
+                        "description": "Min pub date for cited_by (YYYY-MM-DD)."
                     },
                     "sort_by": {
                         "type": "string",
                         "enum": ["authority", "recent"],
                         "default": "authority",
-                        "description": "Ranking order for incoming citations ('cited_by'): 'authority' (most-cited landmarks / plenary courts first) or 'recent' (most recent rulings first)."
+                        "description": "Sort order for cited_by: authority or recent."
                     },
                     "sources": {
                         "type": "array",
                         "maxItems": 64,
                         "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                        "description": "Optional allowlist of source codes for returned citations."
+                        "description": "Source allowlist."
                     },
                     "exclude": {
                         "type": "array",
                         "maxItems": 64,
                         "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                        "description": "Optional list of source codes to exclude from returned citations."
+                        "description": "Sources to exclude."
                     },
                     "limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 100,
                         "default": 25,
-                        "description": "Maximum number of citation edges to return (1 to 100, default 25)."
+                        "description": "Max edges (1-100, default 25)."
                     },
                     "per_source_limit": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 50,
-                        "description": "Optional per-source cap (1 to 50, applies to 'cited_by') so one prolific court or dataset does not crowd out other sources."
+                        "description": "Per-source cap (1-50, cited_by only)."
                     },
                     "include_titles": {
                         "type": "boolean",
                         "default": true,
-                        "description": "When true (default), hydrate returned citation hits with canonical titles and legal states where available."
+                        "description": "Include canonical titles and states."
                     },
                     "include_snippets": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, attach bounded citation-context snippets and highlights on returned citation hits without hydrating full text bodies."
+                        "description": "Include citation-context snippets."
                     },
                     "snippet_max_chars": {
                         "type": "integer",
                         "minimum": 80,
                         "maximum": 2000,
                         "default": 360,
-                        "description": "Maximum snippet length in characters when include_snippets is enabled (80 to 2000, default 360)."
+                        "description": "Max snippet chars (80-2000, default 360)."
                     },
                     "include_fate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true (for 'cited_by'), compute deterministic normative_fate for the target document (QPC review and verified appellate review (appellate_review) vs untyped higher_court_citations; no_recorded_review does not imply upheld or final)."
+                        "description": "Include normative_fate for cited_by (QPC & verified appellate review)."
                     }
                 }
             },
@@ -416,7 +425,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "check_in_force",
             "title": "Check Statute In Force",
-            "description": "Deterministically verify whether a French or EU statute or canonical doc_id is in_force, abrogated, superseded, not_yet_in_force, or unknown on an optional as_of_date, returning the active version, replacement target, and version timeline.",
+            "description": "Verify whether a French/EU statute or doc_id is in_force, abrogated, superseded, not_yet_in_force, or unknown on an optional as_of_date, with version timeline.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -424,28 +433,28 @@ pub fn list_tool_definitions() -> Vec<Value> {
                     "doc_id": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Canonical document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032041571'). Provide either 'doc_id' OR 'citation'."
+                        "description": "Canonical SOURCE:ID (or use citation)."
                     },
                     "citation": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 512,
-                        "description": "Natural French or EU statutory citation (e.g. 'art. 1240 C. civ.', 'art. 1382 C. civ.', 'Article L1235-3 du Code du travail') or logical_id. Provide either 'doc_id' OR 'citation'."
+                        "description": "Natural statutory citation (e.g. 'art. 1240 C. civ.')."
                     },
                     "as_of_date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional reference date in YYYY-MM-DD format at which to check legal validity (defaults to current law; alias: 'date')."
+                        "description": "Reference date (YYYY-MM-DD; alias: date)."
                     },
                     "date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional alias for 'as_of_date' in YYYY-MM-DD format at which to check legal validity."
+                        "description": "Alias for as_of_date (YYYY-MM-DD)."
                     },
                     "include_fate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, also compute deterministic normative_fate (Conseil constitutionnel QPC review and supreme-court citations) alongside temporal in-force status."
+                        "description": "Include normative_fate (QPC review & supreme-court citations)."
                     }
                 }
             },
@@ -459,7 +468,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "verify_citations",
             "title": "Verify Legal Citations",
-            "description": "Batch cite-check 1 to 50 French/EU legal citations or extract and verify citations from raw draft text in one call. Detects valid_in_force, abrogated, superseded, not_yet_in_force, wrong_code, metadata_mismatch, not_found, and ambiguous citations with official URLs, excerpts, caution_note warnings (e.g. reassigned article numbers), and suggested fixes. Lists legal references in a draft that it could not check. Pass 'claims' to compare the figures and dates of each statement with the text it cites and get the passage; pass 'changed_since' to learn which cited articles changed since a date. A CLEAN verdict covers existence, validity and figures, never the legal meaning of a statement.",
+            "description": "Cite-check 1-50 citations, extract+verify from draft text, or check claims (figures/dates) against cited sources. Flags metadata_mismatch, caution_note, and excerpts; optional changed_since and include_fate. CLEAN covers existence/validity/figures, not legal meaning.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -469,7 +478,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "minItems": 1,
                         "maxItems": 50,
                         "items": { "type": "string", "minLength": 1, "maxLength": 512 },
-                        "description": "Ordered list of 1 to 50 legal citations or canonical doc_ids to verify. Provide exactly one of 'citations', 'text' or 'claims'."
+                        "description": "1-50 citations or doc_ids (mutually exclusive with text/claims)."
                     },
                     "claims": {
                         "type": "array",
@@ -480,37 +489,37 @@ pub fn list_tool_definitions() -> Vec<Value> {
                             "additionalProperties": false,
                             "required": ["citation", "claim"],
                             "properties": {
-                                "citation": { "type": "string", "minLength": 1, "maxLength": 512, "description": "The source cited, down to the article for a statute." },
-                                "claim": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "The sentence that relies on it, e.g. 'Le consommateur a 14 jours pour se rétracter.'" }
+                                "citation": { "type": "string", "minLength": 1, "maxLength": 512 },
+                                "claim": { "type": "string", "minLength": 1, "maxLength": 1000 }
                             }
                         },
-                        "description": "Statements to check against their source (1 to 50, in French). Each result carries claim_check: the closest passage of the source, and whether each duration, amount, percentage and date of the claim is in it. Provide exactly one of 'citations', 'text' or 'claims'."
+                        "description": "1-50 French {citation, claim} pairs to check figures/dates against source."
                     },
                     "changed_since": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional date in YYYY-MM-DD format. Each cited article then reports changes: changed, unchanged, created or repealed since that date, with the doc_ids to pass to diff_versions; not_tracked for whole statutes, EU acts and rulings."
+                        "description": "Report statutory changes since YYYY-MM-DD."
                     },
                     "text": {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 32768,
-                        "description": "Raw draft legal brief or memo text (up to 32 KiB) from which Dacrel will extract and verify citations automatically. Provide exactly one of 'citations', 'text' or 'claims'."
+                        "description": "Draft brief text (<=32 KiB) to extract and verify citations."
                     },
                     "as_of_date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional reference date in YYYY-MM-DD format at which to check legal validity (defaults to current law; alias: 'date')."
+                        "description": "Reference date (YYYY-MM-DD; alias: date)."
                     },
                     "date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional alias for 'as_of_date' in YYYY-MM-DD format at which to check legal validity."
+                        "description": "Alias for as_of_date (YYYY-MM-DD)."
                     },
                     "include_fate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "When true, compute deterministic normative_fate for verified citations (Conseil constitutionnel QPC review and verified appellate review (appellate_review) vs untyped higher_court_citations; no_recorded_review does not imply upheld or final) and report fate_checked/adverse_fate/fate_skipped_cap in the summary."
+                        "description": "Include normative_fate (QPC & verified appellate review)."
                     }
                 }
             },
@@ -524,7 +533,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "diff_versions",
             "title": "Diff Statutory Versions",
-            "description": "Deterministically redline two versions of a French or EU legal text by citation across dates ('citation' + 'date_from' [+ optional 'date_to']) or directly between two canonical doc_ids ('doc_id_a' + 'doc_id_b').",
+            "description": "Redline two versions of a French/EU legal text by (citation + date_from [+ date_to]) or (doc_id_a + doc_id_b).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -533,27 +542,27 @@ pub fn list_tool_definitions() -> Vec<Value> {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 512,
-                        "description": "Natural French or EU statutory citation to compare across dates (e.g. 'article 1112-1 du code civil'). Provide either ('citation' + 'date_from' [+ optional 'date_to']) OR ('doc_id_a' + 'doc_id_b')."
+                        "description": "Statutory citation (paired with date_from)."
                     },
                     "date_from": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Baseline date in YYYY-MM-DD format for the 'from' version when comparing by 'citation'."
+                        "description": "Baseline date (YYYY-MM-DD)."
                     },
                     "date_to": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Optional target date in YYYY-MM-DD format for the 'to' version when comparing by 'citation' (defaults to current law if omitted)."
+                        "description": "Target date (YYYY-MM-DD; defaults to current law)."
                     },
                     "doc_id_a": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Canonical 'before' document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000032040787'). Must be paired with 'doc_id_b'."
+                        "description": "Canonical 'before' doc_id (paired with doc_id_b)."
                     },
                     "doc_id_b": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "Canonical 'after' document identifier in SOURCE:ID format (e.g. 'LEGI:LEGIARTI000036829828'). Must be paired with 'doc_id_a'."
+                        "description": "Canonical 'after' doc_id (paired with doc_id_a)."
                     }
                 }
             },
@@ -567,7 +576,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "list_sources",
             "title": "List Legal Sources",
-            "description": "List publicly enabled French and EU legal datasets available through the Dacrel API, including source codes, descriptions, publisher attributions, official_url, update_cadence, doc_id_example, and index totals.",
+            "description": "List enabled French and EU legal datasets (codes, descriptions, official_url, cadence, totals).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -583,7 +592,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "get_account_balance",
             "title": "Get Account Balance",
-            "description": "Retrieve the authenticated Dacrel account's credit balance, prices, and 30-day usage. Report amounts to the user in credits: 1 credit = 5,000 micro, the unit of every *_micro field.",
+            "description": "Get account credit balance, pricing, and 30d usage (1 credit = 5,000 micro).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -599,7 +608,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
         json!({
             "name": "send_feedback",
             "title": "Send Feedback to Dacrel",
-            "description": "Submit optional user feedback (bug report, missing document, wrong citation, auth issue, feature request, or question) to the Dacrel team (0 credits). Makes no changes to user accounts, billing, or legal records. Never include client names, personal data, or confidential case facts.",
+            "description": "Submit optional user feedback to Dacrel (0 credits; makes no changes to user accounts, billing, or legal records; omit PII).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -615,39 +624,18 @@ pub fn list_tool_definitions() -> Vec<Value> {
                             "feature_request",
                             "question",
                             "other"
-                        ],
-                        "description": "Category of feedback or issue being reported."
+                        ]
                     },
                     "message": {
                         "type": "string",
                         "minLength": 10,
                         "maxLength": 2000,
-                        "description": "Concise description of the issue, missing text, or question (10 to 2000 characters). Do NOT include client PII or confidential case details."
+                        "description": "Concise feedback (10-2000 chars; no PII)."
                     },
-                    "doc_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 256,
-                        "description": "Optional canonical document ID involved (e.g. 'LEGI:LEGIARTI000032041571')."
-                    },
-                    "source": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional dataset source code involved (e.g. 'LEGI', 'CASS', 'BOFIP', 'EURLEX')."
-                    },
-                    "related_request_id": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 64,
-                        "description": "Optional X-Request-Id from a previous Dacrel API/MCP call to help diagnose the issue."
-                    },
-                    "contact_email": {
-                        "type": "string",
-                        "minLength": 5,
-                        "maxLength": 254,
-                        "description": "Optional reply email address (defaults to the authenticated account's email when signed in)."
-                    }
+                    "doc_id": { "type": "string", "minLength": 1, "maxLength": 256 },
+                    "source": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "related_request_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "contact_email": { "type": "string", "minLength": 5, "maxLength": 254 }
                 }
             },
             "annotations": {
@@ -965,18 +953,24 @@ async fn handle_search_law(
         )));
     }
 
-    // Default include_snippets and include_visas to true whenever include_contents is false or
-    // omitted, so AI agents and lawyers receive titles, legal state, query-relevant snippets, and
-    // governing visas on court rulings without dumping full bodies.
+    // Compact defaults whenever include_contents is false or omitted:
+    // - limit defaults to 5 (instead of gateway's 10)
+    // - include_snippets defaults to true with snippet_max_chars=300
+    // - include_visas defaults to false (opt-in to avoid per-hit visa bloat)
     let include_snippets = if args.include_contents == Some(true) {
         args.include_snippets
     } else {
         Some(args.include_snippets.unwrap_or(true))
     };
+    let snippet_max_chars = if include_snippets == Some(true) {
+        Some(args.snippet_max_chars.unwrap_or(DEFAULT_SNIPPET_MAX_CHARS))
+    } else {
+        args.snippet_max_chars
+    };
     let include_visas = if args.include_contents == Some(true) {
         args.include_visas
     } else {
-        Some(args.include_visas.unwrap_or(true))
+        Some(args.include_visas.unwrap_or(false))
     };
 
     let include_contents_flag = args.include_contents == Some(true);
@@ -990,10 +984,10 @@ async fn handle_search_law(
         cites,
         sources: clean_string_list(args.sources, "search_law", "sources")?,
         exclude: clean_string_list(args.exclude, "search_law", "exclude")?,
-        limit: args.limit,
+        limit: Some(args.limit.unwrap_or(DEFAULT_SEARCH_LIMIT)),
         include_contents: args.include_contents,
         include_snippets,
-        snippet_max_chars: args.snippet_max_chars,
+        snippet_max_chars,
         include_visas,
     };
 
@@ -1006,7 +1000,7 @@ async fn handle_search_law(
                 &resp.meta,
                 include_contents_flag,
             );
-            Ok(tool_ok(text, resp.data))
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1312,7 +1306,8 @@ async fn handle_get_document(
         ToolDispatchError::InvalidParams(format!("Invalid get_document arguments: {e}"))
     })?;
 
-    let max_body_chars = validate_max_body_chars(args.max_body_chars, "get_document")?;
+    let max_body_chars = validate_max_body_chars(args.max_body_chars, "get_document")?
+        .unwrap_or(DEFAULT_BODY_MAX_CHARS);
     let req = parse_lookup_args(
         GetDocumentArgs {
             max_body_chars: None,
@@ -1325,8 +1320,9 @@ async fn handle_get_document(
     match client.lookup(bearer_token, request_id, &req).await {
         Ok(resp) => match resp.data {
             LookupOutcome::Found(value) => {
-                let text = format_lookup_response_bounded(&req, &value, &resp.meta, max_body_chars);
-                Ok(tool_ok(text, value))
+                let text =
+                    format_lookup_response_bounded(&req, &value, &resp.meta, Some(max_body_chars));
+                Ok(tool_ok_text(text))
             }
             LookupOutcome::Ambiguous(amb) => {
                 let cap = capped_string_capacity(
@@ -1354,14 +1350,7 @@ async fn handle_get_document(
                 out.push_str(
                     "\nNext step: Call get_document again with 'path' set to one of the candidate_paths above, or set 'all': true to retrieve every matching version.",
                 );
-                let structured = json!({
-                    "status": "ambiguous",
-                    "target": target_label,
-                    "message": amb.message,
-                    "candidate_paths": amb.candidate_paths,
-                    "request_id": amb.request_id,
-                });
-                Ok(tool_ok(out, structured))
+                Ok(tool_ok_text(out))
             }
         },
         Err(err) => Ok(tool_err_from_api(err)),
@@ -1464,7 +1453,8 @@ async fn handle_get_documents_batch(
     let args: GetDocumentsBatchArgs = serde_json::from_value(raw_args).map_err(|e| {
         ToolDispatchError::InvalidParams(format!("Invalid get_documents_batch arguments: {e}"))
     })?;
-    let max_body_chars = validate_max_body_chars(args.max_body_chars, "get_documents_batch")?;
+    let max_body_chars = validate_max_body_chars(args.max_body_chars, "get_documents_batch")?
+        .unwrap_or_else(|| default_batch_body_max_chars(args.items.len()));
 
     if args.items.is_empty() || args.items.len() > 25 {
         return Err(ToolDispatchError::InvalidParams(format!(
@@ -1544,9 +1534,13 @@ async fn handle_get_documents_batch(
                     &mut resp.data,
                 );
             }
-            let text =
-                format_batch_lookup_response_bounded(&req, &resp.data, &resp.meta, max_body_chars);
-            Ok(tool_ok(text, resp.data))
+            let text = format_batch_lookup_response_bounded(
+                &req,
+                &resp.data,
+                &resp.meta,
+                Some(max_body_chars),
+            );
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1686,7 +1680,7 @@ async fn handle_get_citations(
                 &resp.data,
                 &resp.meta,
             );
-            Ok(tool_ok(text, resp.data))
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1716,7 +1710,7 @@ async fn handle_check_in_force(
     match client.in_force(bearer_token, request_id, &req).await {
         Ok(resp) => {
             let text = format_in_force_response(req.display_target(), &resp.data, &resp.meta);
-            Ok(tool_ok(text, resp.data))
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1827,7 +1821,7 @@ async fn handle_verify_citations(
     match client.verify(bearer_token, request_id, &req).await {
         Ok(resp) => {
             let text = format_verify_response(&resp.data, &resp.meta);
-            Ok(tool_ok(text, resp.data))
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -1924,7 +1918,7 @@ async fn handle_diff_versions(
         Ok(resp) => match resp.data {
             LookupOutcome::Found(value) => {
                 let text = format_diff_response(&value, &resp.meta);
-                Ok(tool_ok(text, value))
+                Ok(tool_ok_text(text))
             }
             LookupOutcome::Ambiguous(amb) => {
                 let target_label = match (&req.citation, &req.doc_id_a, &req.doc_id_b) {
@@ -1957,14 +1951,7 @@ async fn handle_diff_versions(
                 out.push_str(
                     "\nNext step: Inspect candidate_paths with get_document (passing 'path'), then call diff_versions with canonical 'doc_id_a' and 'doc_id_b'.",
                 );
-                let structured = json!({
-                    "status": "ambiguous",
-                    "target": target_label,
-                    "message": amb.message,
-                    "candidate_paths": amb.candidate_paths,
-                    "request_id": amb.request_id,
-                });
-                Ok(tool_ok(out, structured))
+                Ok(tool_ok_text(out))
             }
         },
         Err(err) => Ok(tool_err_from_api(err)),
@@ -1984,7 +1971,7 @@ async fn handle_list_sources(
     match client.list_sources(bearer_token, request_id).await {
         Ok(resp) => {
             let text = format_sources_response(&resp.data, &resp.meta);
-            Ok(tool_ok(text, resp.data))
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -2003,9 +1990,7 @@ async fn handle_get_account_balance(
     match client.account_balance(bearer_token, request_id).await {
         Ok(resp) => {
             let text = format_account_balance_response(&resp.data, &resp.meta);
-            let mut data = resp.data;
-            add_credit_amounts(&mut data);
-            Ok(tool_ok(text, data))
+            Ok(tool_ok_text(text))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -2376,9 +2361,19 @@ fn format_search_response(
 
     match results {
         Some(items) if !items.is_empty() => {
+            let body_max_chars =
+                include_contents.then(|| default_batch_body_max_chars(items.len()));
+            let mut unique_attributions: Vec<&str> = Vec::new();
             for (idx, item) in items.iter().enumerate() {
-                out.push('\n');
-                format_hit_item(&mut out, idx + 1, item);
+                format_hit_item(&mut out, idx + 1, item, false, body_max_chars);
+                if let Some(attr) = item.as_object().and_then(|o| str_field(o, "attribution"))
+                    && !unique_attributions.contains(&attr)
+                {
+                    unique_attributions.push(attr);
+                }
+            }
+            if !unique_attributions.is_empty() {
+                let _ = writeln!(out, "Attribution: {}", unique_attributions.join(" | "));
             }
             if !include_contents {
                 let sample_ids: Vec<String> = items
@@ -2399,12 +2394,12 @@ fn format_search_response(
                     .collect();
                 if sample_ids.is_empty() {
                     out.push_str(
-                        "\nNext step: Snippets are truncated previews; hydrate decisive doc_ids (and key Visas) in full in one get_documents_batch call before citing.\n",
+                        "Next step: Hydrate with get_document/get_documents_batch when snippets omit the decisive clause, date, figure, or dispositif.\n",
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "\nNext step: Snippets are truncated previews; hydrate decisive doc_ids (e.g. {}) and key Visas in full in one get_documents_batch call before citing.",
+                        "Next step: Hydrate with get_document/get_documents_batch (e.g. {}) when snippets omit the decisive clause, date, figure, or dispositif.",
                         sample_ids.join(", ")
                     );
                 }
@@ -2426,7 +2421,13 @@ fn format_search_response(
     out
 }
 
-fn format_hit_item(out: &mut String, rank: usize, item: &Value) {
+fn format_hit_item(
+    out: &mut String,
+    rank: usize,
+    item: &Value,
+    emit_attribution: bool,
+    body_max_chars: Option<usize>,
+) {
     let Some(obj) = item.as_object() else {
         let _ = writeln!(out, "{rank}. {item}");
         return;
@@ -2504,15 +2505,15 @@ fn format_hit_item(out: &mut String, rank: usize, item: &Value) {
             out.push_str("plenary");
         }
     }
+    if emit_attribution && let Some(url) = str_field(obj, "official_url") {
+        write_sep(out);
+        let _ = write!(out, "official_url: {url}");
+    }
     if wrote_meta {
         out.push('\n');
     }
 
-    if let Some(url) = str_field(obj, "official_url") {
-        let _ = writeln!(out, "   official_url: {url}");
-    }
-
-    if let Some(attr) = str_field(obj, "attribution") {
+    if emit_attribution && let Some(attr) = str_field(obj, "attribution") {
         let _ = writeln!(out, "   attribution: {attr}");
     }
 
@@ -2524,8 +2525,19 @@ fn format_hit_item(out: &mut String, rank: usize, item: &Value) {
 
     if let Some(body) = str_field(obj, "body") {
         out.push_str("   text: ");
-        out.push_str(body);
-        out.push('\n');
+        if let Some(cap) = body_max_chars
+            && body.chars().count() > cap
+        {
+            let truncated = truncate_body_preserving_dispositif(body, cap);
+            out.push_str(&truncated);
+            out.push('\n');
+            out.push_str(
+                "   (Truncated; call get_document with a higher max_body_chars for full text.)\n",
+            );
+        } else {
+            out.push_str(body);
+            out.push('\n');
+        }
     } else {
         let snippet = str_field(obj, "snippet").or_else(|| str_field(obj, "excerpt"));
         if let Some(s) = snippet {
@@ -2534,9 +2546,15 @@ fn format_hit_item(out: &mut String, rank: usize, item: &Value) {
             out.push('\n');
         }
         if let Some(arr) = obj.get("highlights").and_then(Value::as_array) {
+            let snippet_lower = snippet.map(str::to_lowercase);
             let mut wrote_hl = false;
             for hl in arr.iter().filter_map(Value::as_str).map(str::trim) {
-                if hl.is_empty() || snippet == Some(hl) {
+                if hl.is_empty() {
+                    continue;
+                }
+                if let Some(ref s_low) = snippet_lower
+                    && s_low.contains(&hl.to_lowercase())
+                {
                     continue;
                 }
                 if !wrote_hl {
@@ -3144,6 +3162,14 @@ fn truncate_body_preserving_dispositif(body: &str, max_chars: usize) -> String {
     if let Some((op_start, op_end)) = find_operative_dispositif_span(body) {
         let op_slice = body[op_start..op_end].trim();
         if !op_slice.is_empty() {
+            let up_to_op_end = body[..op_end].trim_end();
+            let up_to_op_end_chars = up_to_op_end.chars().count();
+            if up_to_op_end_chars <= max_chars {
+                let omitted = total_chars.saturating_sub(up_to_op_end_chars);
+                return format!(
+                    "{up_to_op_end}\n\n[... {omitted} chars of appended pleadings omitted; operative dispositif preserved ...]\n[TRUNCATED: {up_to_op_end_chars}/{total_chars} chars]"
+                );
+            }
             let op_budget = (max_chars * 2 / 5).max(200).min(max_chars / 2);
             let op_kept = char_boundary_prefix_word(op_slice, op_budget);
             let op_kept_chars = op_kept.chars().count();
@@ -3152,15 +3178,13 @@ fn truncate_body_preserving_dispositif(body: &str, max_chars: usize) -> String {
                 .saturating_sub(op_kept_chars)
                 .saturating_sub(marker_reserve)
                 .max(120);
-            let head = char_boundary_prefix_word(body, head_budget);
-            if head.len() < op_start {
-                let head_chars = head.chars().count();
-                let omitted = total_chars.saturating_sub(head_chars.saturating_add(op_kept_chars));
-                let shown = head_chars.saturating_add(op_kept_chars);
-                return format!(
-                    "{head}\n\n[... {omitted} chars omitted; operative dispositif preserved ...]\n\n{op_kept}\n[TRUNCATED: {shown}/{total_chars} chars]"
-                );
-            }
+            let head = char_boundary_prefix_word(&body[..op_start], head_budget);
+            let head_chars = head.chars().count();
+            let omitted = total_chars.saturating_sub(head_chars.saturating_add(op_kept_chars));
+            let shown = head_chars.saturating_add(op_kept_chars);
+            return format!(
+                "{head}\n\n[... {omitted} chars omitted; operative dispositif preserved ...]\n\n{op_kept}\n[TRUNCATED: {shown}/{total_chars} chars]"
+            );
         }
     }
 
@@ -3281,9 +3305,10 @@ fn format_graph_response(
 
     match items {
         Some(list) if !list.is_empty() => {
+            let body_max_chars = Some(default_batch_body_max_chars(list.len()));
             for (idx, item) in list.iter().enumerate() {
                 out.push('\n');
-                format_hit_item(&mut out, idx + 1, item);
+                format_hit_item(&mut out, idx + 1, item, true, body_max_chars);
             }
         }
         Some(_) => {
@@ -3451,7 +3476,7 @@ fn write_timeline_entries(out: &mut String, list: &[Value]) {
         let remaining = list.len() - MAX_TIMELINE_ENTRIES;
         let _ = writeln!(
             out,
-            "... and {remaining} more version(s) in structuredContent."
+            "... and {remaining} more version(s) omitted (pass as_of_date to narrow)."
         );
     }
 }
@@ -3796,7 +3821,7 @@ fn format_claim_check(out: &mut String, check: &Map<String, Value>) {
         "no_figures" => "nothing to compare automatically; read the passage",
         "no_passage" => "no passage of the source resembles the claim",
         "needs_article" => "NOT compared: cite a precise article",
-        _ => "see structuredContent",
+        _ => "unrecognized status",
     };
     let _ = writeln!(out, "   claim_check: {status} ({meaning})");
     format_optional_text_field(out, check, "claim");
@@ -4350,29 +4375,6 @@ fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> St
     out
 }
 
-/// Some clients (Claude) show the model only structuredContent, so the credit amounts go there too.
-/// The `*_micro` fields stay unchanged.
-fn add_credit_amounts(data: &mut Value) {
-    let Some(obj) = data.as_object_mut() else {
-        return;
-    };
-    let mut credits = serde_json::Map::new();
-    if let Some(micro) = obj.get("balance_micro").and_then(Value::as_i64) {
-        credits.insert("balance".to_owned(), micro_as_credits(micro).into());
-    }
-    for section in ["pricing", "usage_30d"] {
-        for (key, val) in obj.get(section).and_then(Value::as_object).into_iter().flatten() {
-            if let (Some(name), Some(micro)) = (key.strip_suffix("_micro"), val.as_i64()) {
-                let name = if section == "usage_30d" { "used_30d" } else { name };
-                credits.insert(name.to_owned(), micro_as_credits(micro).into());
-            }
-        }
-    }
-    if !credits.is_empty() {
-        obj.insert("in_credits".to_owned(), credits.into());
-    }
-}
-
 fn append_sorted_object_section(
     out: &mut String,
     obj: &serde_json::Map<String, Value>,
@@ -4588,7 +4590,7 @@ mod tests {
         assert!(text.contains("state: VIGUEUR"));
         assert!(text.contains("snippet: Tout fait quelconque de l'homme"));
         assert!(text.contains("highlights: faute | réparer le dommage"));
-        assert!(text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"));
+        assert!(!text.contains("official_url:"), "search hits omit official_url to save tokens:\n{text}");
         assert!(text.contains("2. CASS:JURITEXT000011111111"));
     }
 
@@ -4747,7 +4749,17 @@ mod tests {
             mode_desc.contains("hybrid") && mode_desc.contains("conceptual"),
             "search_law mode description should guide agents to hybrid for conceptual queries: {mode_desc}"
         );
-        assert_eq!(search_props["snippet_max_chars"]["default"], 600);
+        assert_eq!(search_props["limit"]["default"], 5);
+        assert_eq!(search_props["snippet_max_chars"]["default"], 180);
+        assert_eq!(search_props["include_visas"]["default"], false);
+        assert_eq!(
+            by_name("get_document")["inputSchema"]["properties"]["max_body_chars"]["default"],
+            2500
+        );
+        assert_eq!(
+            by_name("get_documents_batch")["inputSchema"]["properties"]["max_body_chars"]["default"],
+            2500
+        );
         assert!(search_props.get("date").is_some());
         assert!(search_props.get("as_of_date").is_some());
         assert!(search_props.get("decision_date_from").is_some());
@@ -6392,5 +6404,243 @@ mod tests {
         assert!(rendered.contains("Visas: CGCT L2333-76 (LEGI:LEGIARTI000042915265)"), "{rendered}");
         assert!(rendered.contains("Dispositif: DECIDE : Article 1er"), "{rendered}");
         assert!(!rendered.contains("[TRUNCATED:"), "{rendered}");
+    }
+
+    #[test]
+    fn mcp_payload_and_schema_optimizations_enforced() {
+        // (a) tools/list wire byte size decreased materially from 22,501 B baseline (< 14,000 B)
+        let tools_json = cached_tools_list_json();
+        assert!(
+            tools_json.len() < 14_000,
+            "tools/list wire payload should stay slim (< 14,000 B, down from 22,501 B), got {} B",
+            tools_json.len()
+        );
+
+        // (b) search_law deduplicates repeated per-hit attribution into one footer
+        //     and drops highlights already present in the snippet (while keeping non-redundant ones)
+        let search_payload = json!({
+            "results": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041571",
+                    "title": "Article 1240 — Code civil",
+                    "state": "VIGUEUR",
+                    "attribution": "Source : DILA — Légifrance (LEGI), Licence Ouverte 2.0",
+                    "snippet": "Tout fait quelconque de l'homme, qui cause à autrui un dommage, oblige celui par la faute duquel il est arrivé à le réparer.",
+                    "highlights": ["cause à autrui un dommage", "faute"]
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI000032041565",
+                    "title": "Article 1241 — Code civil",
+                    "state": "VIGUEUR",
+                    "attribution": "Source : DILA — Légifrance (LEGI), Licence Ouverte 2.0",
+                    "snippet": "Chacun est responsable du dommage qu'il a causé non seulement par son fait.",
+                    "highlights": ["dommage", "négligence ou imprudence"]
+                },
+                {
+                    "doc_id": "CASS:JURITEXT000047123456",
+                    "title": "Cour de cassation, Civ. 2e",
+                    "state": "PUBLIE",
+                    "attribution": "Source : DILA — CASS, Licence Ouverte 2.0",
+                    "snippet": "Vu l'article 1240 du code civil."
+                }
+            ]
+        });
+        let text = format_search_response(
+            "responsabilité délictuelle",
+            &search_payload,
+            &ResponseMetadata::default(),
+            false,
+        );
+        // Attribution appears ONCE per unique source in the footer, never per-hit
+        assert!(!text.contains("   attribution:"), "per-hit attribution must be omitted:\n{text}");
+        assert_eq!(
+            text.matches("Source : DILA — Légifrance (LEGI), Licence Ouverte 2.0").count(),
+            1,
+            "LEGI attribution must appear exactly once:\n{text}"
+        );
+        assert_eq!(
+            text.matches("Source : DILA — CASS, Licence Ouverte 2.0").count(),
+            1,
+            "CASS attribution must appear exactly once:\n{text}"
+        );
+        assert!(
+            text.contains("Attribution: Source : DILA — Légifrance (LEGI), Licence Ouverte 2.0 | Source : DILA — CASS, Licence Ouverte 2.0\n"),
+            "expected deduplicated Attribution footer:\n{text}"
+        );
+        // Hit 1 highlights are both substrings of snippet -> dropped; Hit 2 keeps only the non-redundant highlight
+        assert!(!text.contains("cause à autrui un dommage | faute"), "{text}");
+        assert!(text.contains("   highlights: négligence ou imprudence\n"), "{text}");
+
+        // (c) tool_ok_text omits structuredContent (no double full-body bloat) and default body cap is 6,000 chars
+        let huge_body = format!(
+            "Exposé du litige : {}\nPAR CES MOTIFS : CASSE ET ANNULE l'arrêt attaqué.\nMOYEN ANNEXE : {}",
+            "Attendu que la cour d'appel a retenu la responsabilité civile. ".repeat(150),
+            "Moyen annexe très long. ".repeat(200),
+        );
+        assert!(huge_body.chars().count() > DEFAULT_BODY_MAX_CHARS);
+        let doc = json!({
+            "documents": [{
+                "doc_id": "CASS:HUGE",
+                "title": "Cour de cassation — Huge",
+                "body": huge_body
+            }]
+        });
+        let req = LookupRequest {
+            doc_id: Some("CASS:HUGE".to_string()),
+            source: None,
+            id: None,
+            path: None,
+            all: None,
+            include_fate: None,
+        };
+        let bounded = format_lookup_response_bounded(
+            &req,
+            &doc,
+            &ResponseMetadata::default(),
+            Some(DEFAULT_BODY_MAX_CHARS),
+        );
+        assert!(bounded.contains("PAR CES MOTIFS : CASSE ET ANNULE"), "{bounded}");
+        assert!(bounded.contains("[TRUNCATED:"), "{bounded}");
+        assert!(
+            bounded.chars().count() < DEFAULT_BODY_MAX_CHARS + 1000,
+            "default bounded doc should stay near DEFAULT_BODY_MAX_CHARS, got {} chars",
+            bounded.chars().count()
+        );
+        let res = tool_ok_text(bounded);
+        assert!(res.structured_content.is_none());
+        assert!(!res.is_error);
+
+        // (d) Batch total char budget scales down per-doc default cleanly
+        assert_eq!(default_batch_body_max_chars(1), 2500);
+        assert_eq!(default_batch_body_max_chars(2), 2500);
+        assert_eq!(default_batch_body_max_chars(3), 2000);
+        assert_eq!(default_batch_body_max_chars(4), 1500);
+        assert_eq!(default_batch_body_max_chars(5), 1200);
+        assert_eq!(default_batch_body_max_chars(10), 800);
+    }
+
+    #[test]
+    fn search_law_include_contents_caps_inline_bodies_and_preserves_dispositif() {
+        // 1. Single long CASS ruling with multibyte UTF-8 chars is capped to DEFAULT_BODY_MAX_CHARS,
+        //    preserves PAR CES MOTIFS, drops MOYEN ANNEXE, and emits a get_document truncation hint.
+        let long_ruling = format!(
+            "Faits et procédure — préjudice évalué à 12 500 € : {}\nPAR CES MOTIFS : CASSE ET ANNULE l'arrêt rendu par la cour d'appel.\nMOYEN ANNEXE : {}",
+            "Attendu que la juridiction d'appel a violé l'article 1240 du code civil. ".repeat(120),
+            "Moyen produit par la SCP Z — développement très long. ".repeat(150),
+        );
+        assert!(long_ruling.chars().count() > 12_000);
+        let single_payload = json!({
+            "results": [{
+                "doc_id": "CASS:JURITEXT000099999999",
+                "title": "Cour de cassation, Civ. 2e",
+                "state": "PUBLIE",
+                "body": long_ruling
+            }]
+        });
+        let single_text = format_search_response(
+            "responsabilité",
+            &single_payload,
+            &ResponseMetadata::default(),
+            true,
+        );
+        assert!(
+            single_text.contains("PAR CES MOTIFS : CASSE ET ANNULE"),
+            "dispositif must be preserved:\n{single_text}"
+        );
+        assert!(
+            !single_text.contains("Moyen produit par la SCP Z"),
+            "appended MOYEN ANNEXE must be dropped:\n{single_text}"
+        );
+        assert!(
+            single_text.contains("[TRUNCATED:")
+                && single_text.contains("call get_document with a higher max_body_chars"),
+            "truncation marker and get_document hint must be present:\n{single_text}"
+        );
+        assert!(
+            single_text.chars().count() < DEFAULT_BODY_MAX_CHARS + 500,
+            "single inline body should stay near DEFAULT_BODY_MAX_CHARS ({DEFAULT_BODY_MAX_CHARS}), got {} chars",
+            single_text.chars().count()
+        );
+
+        // 2. Five long hits scale per-hit cap via default_batch_body_max_chars(5) = 1200
+        //    so aggregate response stays bounded near DEFAULT_BATCH_TOTAL_CHARS (6000).
+        let five_hits: Vec<Value> = (1..=5)
+            .map(|i| {
+                json!({
+                    "doc_id": format!("JADE:CETATEXT00000000000{i}"),
+                    "title": format!("Conseil d'État #{i}"),
+                    "state": "PUBLIE",
+                    "body": format!(
+                        "Vu la requête n° {i} — indemnité 5 000 € : {}\nDECIDE : Article 1er - La requête est rejetée.",
+                        "Considérant les pièces produites au dossier administratif. ".repeat(120)
+                    )
+                })
+            })
+            .collect();
+        let multi_text = format_search_response(
+            "urbanisme",
+            &json!({ "results": five_hits }),
+            &ResponseMetadata::default(),
+            true,
+        );
+        assert_eq!(
+            multi_text.matches("call get_document with a higher max_body_chars").count(),
+            5,
+            "each truncated hit should emit truncation hint"
+        );
+        assert!(
+            multi_text.contains("DECIDE : Article 1er - La requête est rejetée."),
+            "operative DECIDE should be preserved across batch hits"
+        );
+        assert!(
+            multi_text.chars().count() < DEFAULT_BATCH_TOTAL_CHARS + 2500,
+            "5-hit inline search must stay bounded near DEFAULT_BATCH_TOTAL_CHARS ({DEFAULT_BATCH_TOTAL_CHARS}), got {} chars",
+            multi_text.chars().count()
+        );
+
+        // 3. Short inline body is NOT truncated and emits no truncation hint.
+        let short_payload = json!({
+            "results": [{
+                "doc_id": "LEGI:LEGIARTI000032041571",
+                "title": "Article 1240 — Code civil",
+                "body": "Tout fait quelconque de l'homme, qui cause à autrui un dommage, oblige celui par la faute duquel il est arrivé à le réparer."
+            }]
+        });
+        let short_text = format_search_response(
+            "article 1240",
+            &short_payload,
+            &ResponseMetadata::default(),
+            true,
+        );
+        assert!(!short_text.contains("[TRUNCATED:"), "{short_text}");
+        assert!(!short_text.contains("call get_document"), "{short_text}");
+
+        // 4. Graph response with an inline body is also bounded, and long timelines don't mention structuredContent.
+        let graph_text = format_graph_response(
+            "LEGI:LEGIARTI000032041571",
+            "cited_by",
+            &single_payload,
+            &ResponseMetadata::default(),
+        );
+        assert!(graph_text.contains("[TRUNCATED:"), "{graph_text}");
+        assert!(
+            graph_text.chars().count() < DEFAULT_BODY_MAX_CHARS + 600,
+            "graph inline body should be bounded, got {} chars",
+            graph_text.chars().count()
+        );
+
+        let many_versions: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "doc_id": format!("LEGI:V{i}"),
+                    "valid_from": "2020-01-01",
+                    "status": "superseded"
+                })
+            })
+            .collect();
+        let mut tl_out = String::new();
+        write_timeline_entries(&mut tl_out, &many_versions);
+        assert!(tl_out.contains("... and 5 more version(s) omitted"), "{tl_out}");
+        assert!(!tl_out.contains("structuredContent"), "{tl_out}");
     }
 }
