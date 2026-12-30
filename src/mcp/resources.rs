@@ -7,8 +7,18 @@ use crate::api_client::{ApiClient, ApiError, LookupOutcome};
 pub const SOURCES_RESOURCE_URI: &str = "dacrel://sources";
 pub const GUIDE_RESOURCE_URI: &str = "dacrel://guide";
 pub const TRUST_RESOURCE_URI: &str = "dacrel://trust";
+pub const SKILL_RESEARCH_RESOURCE_URI: &str = "dacrel://skills/french-eu-law-research";
+pub const SKILL_TAX_SOCIAL_RESOURCE_URI: &str = "dacrel://skills/french-tax-social-research";
+pub const SKILL_VERIFY_BRIEF_RESOURCE_URI: &str = "dacrel://skills/verify-french-legal-brief";
 pub const DOC_RESOURCE_TEMPLATE_URI: &str = "dacrel://doc/{source}/{id}";
 const DOC_RESOURCE_URI_PREFIX: &str = "dacrel://doc/";
+
+const SKILL_RESEARCH_MARKDOWN: &str =
+    include_str!("../../skills/french-eu-law-research/SKILL.md");
+const SKILL_TAX_SOCIAL_MARKDOWN: &str =
+    include_str!("../../skills/french-tax-social-research/SKILL.md");
+const SKILL_VERIFY_BRIEF_MARKDOWN: &str =
+    include_str!("../../skills/verify-french-legal-brief/SKILL.md");
 
 #[derive(Debug)]
 pub enum ResourceDispatchError {
@@ -86,6 +96,51 @@ fn cached_trust_resource_result() -> &'static Value {
     })
 }
 
+fn cached_skill_research_resource_result() -> &'static Value {
+    static SKILL_RESEARCH_RESOURCE_RESULT: OnceLock<Value> = OnceLock::new();
+    SKILL_RESEARCH_RESOURCE_RESULT.get_or_init(|| {
+        json!({
+            "contents": [
+                {
+                    "uri": SKILL_RESEARCH_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": SKILL_RESEARCH_MARKDOWN
+                }
+            ]
+        })
+    })
+}
+
+fn cached_skill_tax_social_resource_result() -> &'static Value {
+    static SKILL_TAX_SOCIAL_RESOURCE_RESULT: OnceLock<Value> = OnceLock::new();
+    SKILL_TAX_SOCIAL_RESOURCE_RESULT.get_or_init(|| {
+        json!({
+            "contents": [
+                {
+                    "uri": SKILL_TAX_SOCIAL_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": SKILL_TAX_SOCIAL_MARKDOWN
+                }
+            ]
+        })
+    })
+}
+
+fn cached_skill_verify_brief_resource_result() -> &'static Value {
+    static SKILL_VERIFY_BRIEF_RESOURCE_RESULT: OnceLock<Value> = OnceLock::new();
+    SKILL_VERIFY_BRIEF_RESOURCE_RESULT.get_or_init(|| {
+        json!({
+            "contents": [
+                {
+                    "uri": SKILL_VERIFY_BRIEF_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": SKILL_VERIFY_BRIEF_MARKDOWN
+                }
+            ]
+        })
+    })
+}
+
 pub fn list_resource_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -104,6 +159,24 @@ pub fn list_resource_definitions() -> Vec<Value> {
             "uri": TRUST_RESOURCE_URI,
             "name": "Dacrel Agent Trust & Scope Contract",
             "description": "Zero-auth trust contract: calibrated scope & exclusions (CCDOC, HUDOC, BODACC, non-FR/EU), epistemic guarantees, transparent pricing, and 1-call zero-auth canary.",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uri": SKILL_RESEARCH_RESOURCE_URI,
+            "name": "French & EU Legal Research Workflow",
+            "description": "Zero-credit Markdown workflow skill for dated French & EU legal research across Dacrel's official open-data corpora.",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uri": SKILL_TAX_SOCIAL_RESOURCE_URI,
+            "name": "French Tax & Social Research Workflow",
+            "description": "Zero-credit Markdown workflow skill for French tax doctrine (BOFiP, CONVFISC, ANQ/SEQ) and labour/social law (Code du travail, KALI, ACCO, FICHESTRAVAIL).",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uri": SKILL_VERIFY_BRIEF_RESOURCE_URI,
+            "name": "Verify French Legal Brief Workflow",
+            "description": "Zero-credit Markdown workflow skill for auditing French & EU legal citations, temporal validity, renumberings, ABROGE/ANNULE status, and statutory redlines.",
             "mimeType": "text/markdown"
         }),
     ]
@@ -159,6 +232,9 @@ pub async fn read_resource(
     match uri {
         GUIDE_RESOURCE_URI => Ok(cached_guide_resource_result().clone()),
         TRUST_RESOURCE_URI => Ok(cached_trust_resource_result().clone()),
+        SKILL_RESEARCH_RESOURCE_URI => Ok(cached_skill_research_resource_result().clone()),
+        SKILL_TAX_SOCIAL_RESOURCE_URI => Ok(cached_skill_tax_social_resource_result().clone()),
+        SKILL_VERIFY_BRIEF_RESOURCE_URI => Ok(cached_skill_verify_brief_resource_result().clone()),
         SOURCES_RESOURCE_URI => match client.list_sources(bearer_token, request_id).await {
             Ok(resp) => {
                 let text = serde_json::to_string(&resp.data)

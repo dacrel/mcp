@@ -2905,11 +2905,21 @@ async fn resources_list_and_read_guide_and_sources() {
         .collect();
     assert_eq!(
         uris,
-        vec!["dacrel://sources", "dacrel://guide", "dacrel://trust"]
+        vec![
+            "dacrel://sources",
+            "dacrel://guide",
+            "dacrel://trust",
+            "dacrel://skills/french-eu-law-research",
+            "dacrel://skills/french-tax-social-research",
+            "dacrel://skills/verify-french-legal-brief",
+        ]
     );
     assert_eq!(resources[0]["mimeType"], "application/json");
     assert_eq!(resources[1]["mimeType"], "text/markdown");
     assert_eq!(resources[2]["mimeType"], "text/markdown");
+    assert_eq!(resources[3]["mimeType"], "text/markdown");
+    assert_eq!(resources[4]["mimeType"], "text/markdown");
+    assert_eq!(resources[5]["mimeType"], "text/markdown");
 
     let templates_resp = server
         .handle_payload(
@@ -2982,6 +2992,47 @@ async fn resources_list_and_read_guide_and_sources() {
     assert!(trust_text.contains("500 non-expiring free credits"));
     assert!(trust_text.contains("uvx dacrel canary"));
     assert!(mock_state.recorded.lock().unwrap().is_empty());
+
+    // 2c. resources/read dacrel://skills/* (pure local embedded SKILL.md, zero upstream requests)
+    for (idx, (uri, expected_text)) in [
+        (
+            "dacrel://skills/french-eu-law-research",
+            include_str!("../skills/french-eu-law-research/SKILL.md"),
+        ),
+        (
+            "dacrel://skills/french-tax-social-research",
+            include_str!("../skills/french-tax-social-research/SKILL.md"),
+        ),
+        (
+            "dacrel://skills/verify-french-legal-brief",
+            include_str!("../skills/verify-french-legal-brief/SKILL.md"),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let skill_resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 32 + idx,
+                    "method": "resources/read",
+                    "params": { "uri": uri }
+                }),
+                None,
+            )
+            .await
+            .response
+            .unwrap();
+        let skill_item = &skill_resp["result"]["contents"][0];
+        assert_eq!(skill_item["uri"], uri);
+        assert_eq!(skill_item["mimeType"], "text/markdown");
+        assert_eq!(skill_item["text"].as_str().unwrap(), expected_text);
+        assert!(
+            mock_state.recorded.lock().unwrap().is_empty(),
+            "reading {uri} must not issue any upstream HTTP request"
+        );
+    }
 
     // 3. resources/read dacrel://sources (live GET /v1/sources)
     let sources_resp = server
@@ -4158,6 +4209,10 @@ async fn account_balance_official_url_kind_headers_and_dataset_info_parity() {
     assert!(bal_json["result"].get("structuredContent").is_none());
     assert!(bal_text.contains("- total_requests: 42"), "{bal_text}");
     assert!(bal_text.contains("- total_credits: 10 credits"), "{bal_text}");
+    assert!(
+        !bal_text.contains("Suggested first legal queries"),
+        "non-zero usage must not append first-query suggestions: {bal_text}"
+    );
     assert!(!bal_text.contains("Rate limit:"));
     assert_eq!(mock_state.last_request().unwrap().path, "/v1/account/balance");
 }
@@ -6750,6 +6805,14 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
     assert!(instructions.contains("get_documents_batch"));
     assert!(instructions.contains("when snippets omit the decisive clause"));
     assert!(instructions.contains("Cover all legal issues"));
+    assert!(instructions.contains("dacrel://skills/"));
+    assert!(instructions.contains("verify-french-legal-brief"));
+    assert!(instructions.contains("french-eu-law-research"));
+    assert!(instructions.contains("french-tax-social-research"));
+    assert!(instructions.contains("check_in_force"));
+    assert!(instructions.contains("not balance only"));
+    assert!(!instructions.contains("uvx"));
+    assert!(!instructions.contains("install"));
 
     // 2. prompts/get audit_legal_brief
     let audit = server
@@ -7350,7 +7413,14 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
         }
         assert_eq!(
             card["resources"],
-            json!(["dacrel://sources", "dacrel://guide", "dacrel://trust"])
+            json!([
+                "dacrel://sources",
+                "dacrel://guide",
+                "dacrel://trust",
+                "dacrel://skills/french-eu-law-research",
+                "dacrel://skills/french-tax-social-research",
+                "dacrel://skills/verify-french-legal-brief",
+            ])
         );
         assert_eq!(
             card["resource_templates"],
@@ -11784,4 +11854,115 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
         !t_402.contains("Note: Dacrel account balance is low"),
         "402 error must not append low-credit heads-up: {t_402}"
     );
+}
+
+#[tokio::test]
+async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
+    let payload_slot = Arc::new(Mutex::new(json!({})));
+    let app_state = payload_slot.clone();
+    let app = Router::new().route(
+        "/v1/account/balance",
+        get(move || {
+            let slot = app_state.clone();
+            async move {
+                let body = slot.lock().unwrap().clone();
+                (StatusCode::OK, Json(body))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = ApiClient::new(&format!("http://{addr}"), Duration::from_secs(10)).unwrap();
+    let server = McpServer::new(client);
+
+    let cases = vec![
+        (
+            "zero",
+            json!({
+                "balance_micro": 2_500_000,
+                "usage_30d": { "total_requests": 0, "total_credits_micro": 0 }
+            }),
+            true,
+        ),
+        (
+            "nonzero",
+            json!({
+                "balance_micro": 2_500_000,
+                "usage_30d": { "total_requests": 42, "total_credits_micro": 50_000 }
+            }),
+            false,
+        ),
+        (
+            "missing_total_requests",
+            json!({
+                "balance_micro": 2_500_000,
+                "usage_30d": { "total_credits_micro": 0 }
+            }),
+            false,
+        ),
+        (
+            "missing_usage_30d",
+            json!({ "balance_micro": 2_500_000 }),
+            false,
+        ),
+        (
+            "string_zero",
+            json!({
+                "balance_micro": 2_500_000,
+                "usage_30d": { "total_requests": "0" }
+            }),
+            false,
+        ),
+        (
+            "negative_requests",
+            json!({
+                "balance_micro": 2_500_000,
+                "usage_30d": { "total_requests": -1 }
+            }),
+            false,
+        ),
+    ];
+
+    for (idx, (label, body, expect_suggestions)) in cases.into_iter().enumerate() {
+        *payload_slot.lock().unwrap() = body;
+        let resp = server
+            .handle_payload(
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 100 + idx,
+                    "method": "tools/call",
+                    "params": { "name": "get_account_balance", "arguments": {} }
+                }),
+                Some("dacrel_test_zero_usage"),
+            )
+            .await
+            .response
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], false, "case={label}: {resp}");
+        assert!(
+            resp["result"].get("structuredContent").is_none(),
+            "case={label} must keep structuredContent absent: {resp}"
+        );
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        if expect_suggestions {
+            assert!(
+                text.contains(
+                    "\nSuggested first legal queries (0 calls so far — propose one to the user):\n\
+                     - verify_citations: verify citations in a brief (e.g. art. 1382, art. 1240, art. L. 1235-3 C. civ.)\n\
+                     - check_in_force: check art. 1134 C. civ. as of 2015-06-01 with include_fate=true\n\
+                     - diff_versions: redline art. L. 1235-3 C. trav. between 2017-01-01 and 2018-01-01\n"
+                ),
+                "case={label} missing expected suggestions block:\n{text}"
+            );
+        } else {
+            assert!(
+                !text.contains("Suggested first legal queries"),
+                "case={label} unexpectedly included suggestions:\n{text}"
+            );
+        }
+    }
 }

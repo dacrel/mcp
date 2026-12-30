@@ -4383,6 +4383,21 @@ fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> St
     append_sorted_object_section(&mut out, obj, "pricing", "Prices");
     append_sorted_object_section(&mut out, obj, "usage_30d", "Usage (30d)");
 
+    if obj
+        .get("usage_30d")
+        .and_then(Value::as_object)
+        .and_then(|u| u.get("total_requests"))
+        .and_then(Value::as_i64)
+        == Some(0)
+    {
+        out.push_str(
+            "\nSuggested first legal queries (0 calls so far — propose one to the user):\n\
+             - verify_citations: verify citations in a brief (e.g. art. 1382, art. 1240, art. L. 1235-3 C. civ.)\n\
+             - check_in_force: check art. 1134 C. civ. as of 2015-06-01 with include_fate=true\n\
+             - diff_versions: redline art. L. 1235-3 C. trav. between 2017-01-01 and 2018-01-01\n",
+        );
+    }
+
     out
 }
 
