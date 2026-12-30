@@ -16,7 +16,7 @@ This guide is written for an AI agent verifying and connecting **Dacrel** on beh
   - **`fast` (2 credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
   - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Privacy:** Zero query logging, zero AI training.
-- **Pricing:** **500 non-expiring free credits** on signup (no card required); `2 cr/fast`, `6 cr/hybrid`, `1 cr/doc`, `1 cr/citation`; packs from €15, subs from €50/mo. Static resources (`dacrel://guide`, `dacrel://trust`) and `list_sources` / `get_account_balance` cost **0 credits**.
+- **Pricing:** **500 non-expiring free credits** on signup (no card required); `2 cr/fast`, `6 cr/hybrid`, `1 cr/doc`, `1 cr/citation`; custom top-ups from €5 (€5–€750, e.g. €5 = 667 cr; packs €15–€75), subs from €50/mo (TVA non applicable, art. 293 B du CGI). Static resources (`dacrel://guide`, `dacrel://trust`) and `list_sources` / `get_account_balance` cost **0 credits**.
 
 ## 1. Zero-Auth `<1s` Self-Verification Before Installing
 

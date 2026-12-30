@@ -400,8 +400,8 @@ const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel:/
   - **`hybrid` (`6` credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Free starter grant:** **500 non-expiring free credits** upon signup at `https://dacrel.com/compte` (no credit card required).
 - **Zero-credit discovery tools:** `list_sources`, `get_account_balance`, `send_feedback`, and static MCP resources (`dacrel://guide`, `dacrel://trust`) cost **0 credits**.
-- **Per-call metering:** `2` credits (`fast` search), `6` credits (`hybrid` search), `1` credit (`get_document` / per batch item), `1` credit (`check_in_force` / per verified citation).
-- **Paid options (net, TVA non applicable, art. 293 B CGI):** Pay-as-you-go credit packs from **€15**; monthly subscriptions from **€50/mo** (`Essentiel`).
+- **Per-call metering:** `2` credits (`fast` search, `check_in_force`, `diff_versions`, `get_citations`), `6` credits (`hybrid` search), `1` credit (`get_document` / per batch item / per verified citation).
+- **Paid options (net, TVA non applicable, art. 293 B CGI):** Pay-as-you-go custom top-ups from **€5** (whole euros `€5–€750`, e.g. `€5 = 667 credits` at `€0.0075/cr`, or quick packs `€15–€75`); monthly subscriptions from **€50/mo** (`Essentiel`).
 
 ## 4. 1-Call Zero-Auth Trust Canary
 
@@ -503,7 +503,8 @@ mod tests {
             "500 non-expiring free credits",
             "2` credits (`fast`",
             "6` credits (`hybrid`",
-            "€15",
+            "`2` credits (`fast` search, `check_in_force`",
+            "€5",
             "€50/mo",
             "uvx dacrel canary",
             "POST https://dacrel.com/v1/demo/verify",
