@@ -100,11 +100,12 @@ pub enum ToolMetric {
     ListSources = 8,
     GetAccountBalance = 9,
     SendFeedback = 10,
-    Unknown = 11,
+    TopUpCredits = 11,
+    Unknown = 12,
 }
 
 impl ToolMetric {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::None,
         Self::SearchLaw,
         Self::GetDocument,
@@ -116,6 +117,7 @@ impl ToolMetric {
         Self::ListSources,
         Self::GetAccountBalance,
         Self::SendFeedback,
+        Self::TopUpCredits,
         Self::Unknown,
     ];
 
@@ -130,6 +132,7 @@ impl ToolMetric {
             "diff_versions" => Self::DiffVersions,
             "list_sources" => Self::ListSources,
             "get_account_balance" => Self::GetAccountBalance,
+            "top_up_credits" => Self::TopUpCredits,
             "send_feedback" => Self::SendFeedback,
             _ => Self::Unknown,
         }
@@ -147,6 +150,7 @@ impl ToolMetric {
             Self::DiffVersions => "diff_versions",
             Self::ListSources => "list_sources",
             Self::GetAccountBalance => "get_account_balance",
+            Self::TopUpCredits => "top_up_credits",
             Self::SendFeedback => "send_feedback",
             Self::Unknown => "unknown",
         }
@@ -232,10 +236,11 @@ pub enum UpstreamEndpoint {
     AccountBalance = 10,
     Health = 11,
     Feedback = 12,
+    TopupLink = 13,
 }
 
 impl UpstreamEndpoint {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Search,
         Self::Lookup,
         Self::DocumentGet,
@@ -249,6 +254,7 @@ impl UpstreamEndpoint {
         Self::AccountBalance,
         Self::Health,
         Self::Feedback,
+        Self::TopupLink,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -266,6 +272,7 @@ impl UpstreamEndpoint {
             Self::AccountBalance => "account_balance",
             Self::Health => "health",
             Self::Feedback => "feedback",
+            Self::TopupLink => "topup_link",
         }
     }
 }
@@ -1135,5 +1142,47 @@ mod tests {
             !text.contains("secret_prompt_alice@example.com"),
             "Prometheus output leaked raw unknown prompt name"
         );
+    }
+
+    #[test]
+    fn tool_metric_and_upstream_endpoint_map_top_up_credits_cleanly() {
+        for (idx, tool) in ToolMetric::ALL.iter().enumerate() {
+            assert_eq!(*tool as usize, idx, "ToolMetric::ALL order mismatch");
+        }
+        for (idx, endpoint) in UpstreamEndpoint::ALL.iter().enumerate() {
+            assert_eq!(
+                *endpoint as usize, idx,
+                "UpstreamEndpoint::ALL order mismatch"
+            );
+        }
+        assert_eq!(UpstreamEndpoint::TopupLink.as_str(), "topup_link");
+        for (raw, expected) in [
+            ("top_up_credits", ToolMetric::TopUpCredits),
+            ("nonexistent_tool", ToolMetric::Unknown),
+        ] {
+            assert_eq!(ToolMetric::from_tool_name(raw), expected);
+            if expected != ToolMetric::Unknown {
+                assert_eq!(expected.as_str(), raw);
+            }
+        }
+
+        let metrics = Metrics::new();
+        metrics.record_jsonrpc_request(
+            JsonRpcMethod::ToolsCall,
+            ToolMetric::TopUpCredits,
+            JsonRpcOutcome::Ok,
+        );
+        metrics.record_upstream_request(
+            UpstreamEndpoint::TopupLink,
+            UpstreamStatus::Http(200),
+            Duration::from_millis(12),
+        );
+        let text = metrics.render_prometheus();
+        assert!(text.contains(
+            "dacrel_mcp_jsonrpc_requests_total{method=\"tools/call\",tool=\"top_up_credits\",outcome=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "dacrel_mcp_upstream_requests_total{endpoint=\"topup_link\",status=\"200\"} 1"
+        ));
     }
 }

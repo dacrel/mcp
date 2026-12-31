@@ -47,6 +47,13 @@ const MAX_HEALTH_BODY_BYTES: usize = 64 * 1024;
 const MAX_DOC_PATH_SOURCE_LEN: usize = 64;
 /// Maximum allowed length for a document `id` path segment in `get_document_by_source_id`.
 const MAX_DOC_PATH_ID_LEN: usize = 256;
+/// Maximum allowed length for a sanitized single-use Stripe top-up URL.
+pub const MAX_TOPUP_URL_LEN: usize = 256;
+/// Maximum allowed length for a sanitized RFC 3339 UTC timestamp string.
+pub const MAX_RFC3339_UTC_LEN: usize = 32;
+const TOPUP_TOKEN_PREFIX: &str = "dcr_topup_";
+const MIN_TOPUP_TOKEN_SUFFIX_LEN: usize = 14;
+const MAX_TOPUP_TOKEN_SUFFIX_LEN: usize = 118;
 
 static RETRY_JITTER_COUNTER: AtomicU64 = AtomicU64::new(1);
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
@@ -225,6 +232,14 @@ pub struct DiffRequest {
     pub date_to: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct TopupLinkRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount_eur: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FeedbackRequest {
     pub kind: String,
@@ -279,6 +294,17 @@ pub enum LookupOutcome {
     Ambiguous(AmbiguousLookup),
 }
 
+#[derive(Debug)]
+pub struct InsufficientCreditsError {
+    pub code: Option<String>,
+    pub message: String,
+    pub request_id: Option<String>,
+    pub required_micro: Option<i64>,
+    pub balance_micro: Option<i64>,
+    pub topup_url: Option<String>,
+    pub topup_expires_at: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum ApiError {
     #[error("Authentication failed (HTTP 401): {message}")]
@@ -288,14 +314,8 @@ pub enum ApiError {
         request_id: Option<String>,
     },
 
-    #[error("Insufficient credits (HTTP 402): {message}")]
-    InsufficientCredits {
-        code: Option<String>,
-        message: String,
-        request_id: Option<String>,
-        required_micro: Option<i64>,
-        balance_micro: Option<i64>,
-    },
+    #[error("Insufficient credits (HTTP 402): {}", .0.message)]
+    InsufficientCredits(Box<InsufficientCreditsError>),
 
     #[error("Access forbidden (HTTP 403): {message}")]
     Forbidden {
@@ -379,13 +399,16 @@ impl ApiError {
                     "Verify that DACREL_API_KEY (or your OAuth Bearer token) is set, valid, and not revoked.",
                 ),
             ),
-            ApiError::InsufficientCredits {
-                code,
-                message,
-                request_id,
-                required_micro,
-                balance_micro,
-            } => {
+            ApiError::InsufficientCredits(err) => {
+                let InsufficientCreditsError {
+                    code,
+                    message,
+                    request_id,
+                    required_micro,
+                    balance_micro,
+                    topup_url,
+                    topup_expires_at,
+                } = err.as_ref();
                 // Say it in credits, the unit users buy; keep the upstream text if amounts are missing.
                 let message = match (required_micro, balance_micro) {
                     (Some(req), Some(bal)) => format!(
@@ -395,15 +418,24 @@ impl ApiError {
                     ),
                     _ => message.clone(),
                 };
+                let hint = if let Some(url) = topup_url.as_deref() {
+                    let expiry = match topup_expires_at.as_deref() {
+                        Some(ts) => format!(" (expires at {ts})"),
+                        None => " (valid 30 minutes)".to_string(),
+                    };
+                    format!(
+                        "Do not retry paid tools until the user confirms payment. Share this direct single-use Stripe top-up link with the user in their language (no dashboard login required){expiry}: {url} — Fallback: https://dacrel.com/dashboard?tab=credits"
+                    )
+                } else {
+                    "Retrying will fail until the account is topped up. Tell the user, in their language, that their Dacrel credits are too low to continue and that they can add more, without a subscription, at https://dacrel.com/dashboard?tab=credits".to_string()
+                };
                 format_error_details(
                     "Insufficient credits (HTTP 402)",
                     code.as_deref(),
                     &message,
                     request_id.as_deref(),
                     None,
-                    Some(
-                        "Retrying will fail until the account is topped up. Tell the user, in their language, that their Dacrel credits are too low to continue and that they can add more, without a subscription, at https://dacrel.com/dashboard?tab=credits",
-                    ),
+                    Some(&hint),
                 )
             }
             ApiError::Forbidden {
@@ -658,10 +690,100 @@ impl RetryBudget {
     }
 }
 
+/// Normalized `(scheme, host, port)` origin used to strictly pin single-use `/topup` URLs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopupOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl TopupOrigin {
+    fn from_url(url: &reqwest::Url) -> Option<Self> {
+        let scheme = url.scheme();
+        if scheme != "https" && scheme != "http" {
+            return None;
+        }
+        let host = url.host_str()?;
+        if host.is_empty() {
+            return None;
+        }
+        let port = url.port_or_known_default()?;
+        Some(Self {
+            scheme: scheme.to_string(),
+            host: host.to_ascii_lowercase(),
+            port,
+        })
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        crate::config::validate_http_url(raw, "topup_origin")?;
+        let url = reqwest::Url::parse(raw.trim())
+            .map_err(|err| format!("invalid topup origin '{raw}': {err}"))?;
+        Self::from_url(&url).ok_or_else(|| format!("invalid topup origin '{raw}'"))
+    }
+
+    fn is_loopback(&self) -> bool {
+        self.host == "localhost" || self.host == "127.0.0.1" || self.host == "[::1]"
+    }
+}
+
+/// Origin allowlist policy for `/topup?token=...` URLs minted by upstream Dacrel gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopupOriginPolicy {
+    base_origin: TopupOrigin,
+    expected_topup_origin: Option<TopupOrigin>,
+}
+
+impl TopupOriginPolicy {
+    pub fn from_base_origin(base_origin: TopupOrigin) -> Self {
+        Self {
+            base_origin,
+            expected_topup_origin: None,
+        }
+    }
+
+    pub fn with_expected_origin(mut self, expected: Option<TopupOrigin>) -> Self {
+        self.expected_topup_origin = expected;
+        self
+    }
+
+    pub fn allows(&self, candidate: &TopupOrigin) -> bool {
+        if self.base_origin.scheme == "https" {
+            // When base_url is HTTPS, allow ONLY exact base_url HTTPS origin (never http:// downgrade).
+            return candidate == &self.base_origin;
+        }
+        if self.base_origin.scheme == "http" && self.base_origin.is_loopback() {
+            // Hosted live envelope (DACREL_API_URL=http://127.0.0.1:8080, DACREL_OAUTH_ISSUER=https://dacrel.com):
+            // allow configured oauth_issuer origin (or default https://dacrel.com) OR exact base_url loopback
+            // origin for local dev / E2E tests. Never allow cleartext http:// for non-loopback hosts.
+            if candidate == &self.base_origin {
+                return true;
+            }
+            if let Some(ref expected) = self.expected_topup_origin {
+                return (expected.scheme == "https" || expected.is_loopback())
+                    && candidate == expected;
+            }
+            return candidate.scheme == "https"
+                && candidate.host == "dacrel.com"
+                && candidate.port == 443;
+        }
+        // Non-loopback HTTP base_url: never allow cleartext http:// top-up URLs.
+        if let Some(ref expected) = self.expected_topup_origin {
+            expected.scheme == "https" && candidate == expected
+        } else {
+            candidate.scheme == "https"
+                && candidate.host == "dacrel.com"
+                && candidate.port == 443
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ApiClient {
     http: Client,
     base_url: String,
+    topup_origin_policy: TopupOriginPolicy,
     timeout: Duration,
     metrics: Arc<Metrics>,
     retry_budget: Arc<RetryBudget>,
@@ -721,9 +843,16 @@ impl ApiClient {
             .map_err(|e| ApiError::Transport(e.to_string()))?;
 
         let base_url = base_url.into().trim().trim_end_matches('/').to_string();
+        crate::config::validate_http_url(&base_url, "base_url")
+            .map_err(ApiError::Transport)?;
+        let parsed_base = reqwest::Url::parse(&base_url)
+            .map_err(|e| ApiError::Transport(format!("invalid API base URL '{base_url}': {e}")))?;
+        let base_origin = TopupOrigin::from_url(&parsed_base)
+            .ok_or_else(|| ApiError::Transport(format!("invalid API base URL '{base_url}'")))?;
         Ok(Self {
             http,
             base_url,
+            topup_origin_policy: TopupOriginPolicy::from_base_origin(base_origin),
             timeout,
             metrics,
             retry_budget: Arc::new(RetryBudget::default_budget()),
@@ -731,6 +860,25 @@ impl ApiClient {
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_backoff: DEFAULT_RETRY_BASE_BACKOFF,
         })
+    }
+
+    /// Configure an explicit public origin (e.g. `DACREL_OAUTH_ISSUER`) accepted for single-use
+    /// `/topup?token=...` URLs when `base_url` is a loopback HTTP gateway address.
+    pub fn with_expected_topup_origin(mut self, origin_url: Option<&str>) -> Result<Self, ApiError> {
+        let parsed = match origin_url.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(TopupOrigin::parse(raw).map_err(ApiError::Transport)?),
+            None => None,
+        };
+        self.topup_origin_policy = self.topup_origin_policy.with_expected_origin(parsed);
+        Ok(self)
+    }
+
+    pub fn expected_topup_origin(&self) -> Option<&TopupOrigin> {
+        self.topup_origin_policy.expected_topup_origin.as_ref()
+    }
+
+    pub fn sanitize_topup_url(&self, raw: &str) -> Option<String> {
+        sanitize_topup_url_with_policy(raw, &self.topup_origin_policy)
     }
 
     pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
@@ -810,7 +958,7 @@ impl ApiClient {
 
         if raw.status == StatusCode::CONFLICT {
             let parsed: Value = serde_json::from_slice(&raw.body).unwrap_or(Value::Null);
-            let env = parse_error_envelope_from_value(&parsed, &raw.body, raw.status);
+            let env = parse_error_envelope_from_value(&parsed, &raw.body, raw.status, None);
             let candidate_paths = extract_candidate_paths(&parsed);
             if env.code.as_deref() == Some("ambiguous_lookup") || !candidate_paths.is_empty() {
                 return Ok(ApiResponse {
@@ -829,6 +977,7 @@ impl ApiClient {
             &raw.body,
             raw.meta.request_id,
             raw.meta.retry_after,
+            Some(&self.topup_origin_policy),
         ))
     }
 
@@ -866,7 +1015,7 @@ impl ApiClient {
 
         if raw.status == StatusCode::CONFLICT {
             let parsed: Value = serde_json::from_slice(&raw.body).unwrap_or(Value::Null);
-            let env = parse_error_envelope_from_value(&parsed, &raw.body, raw.status);
+            let env = parse_error_envelope_from_value(&parsed, &raw.body, raw.status, None);
             let candidate_paths = extract_candidate_paths(&parsed);
             if env.code.as_deref() == Some("ambiguous_lookup") || !candidate_paths.is_empty() {
                 return Ok(ApiResponse {
@@ -885,6 +1034,7 @@ impl ApiClient {
             &raw.body,
             raw.meta.request_id,
             raw.meta.retry_after,
+            Some(&self.topup_origin_policy),
         ))
     }
 
@@ -1002,7 +1152,7 @@ impl ApiClient {
 
         if raw.status == StatusCode::CONFLICT {
             let parsed: Value = serde_json::from_slice(&raw.body).unwrap_or(Value::Null);
-            let env = parse_error_envelope_from_value(&parsed, &raw.body, raw.status);
+            let env = parse_error_envelope_from_value(&parsed, &raw.body, raw.status, None);
             let candidate_paths = extract_candidate_paths(&parsed);
             if env.code.as_deref() == Some("ambiguous_lookup") || !candidate_paths.is_empty() {
                 return Ok(ApiResponse {
@@ -1021,6 +1171,7 @@ impl ApiClient {
             &raw.body,
             raw.meta.request_id,
             raw.meta.retry_after,
+            Some(&self.topup_origin_policy),
         ))
     }
 
@@ -1052,6 +1203,23 @@ impl ApiClient {
             bearer_token,
             request_id,
             None,
+        )
+        .await
+    }
+
+    pub async fn create_topup_link(
+        &self,
+        bearer_token: Option<&str>,
+        request_id: Option<&str>,
+        req: &TopupLinkRequest,
+    ) -> Result<ApiResponse<Value>, ApiError> {
+        self.request_json(
+            UpstreamEndpoint::TopupLink,
+            Method::POST,
+            "/v1/account/topup-link",
+            bearer_token,
+            request_id,
+            Some(req),
         )
         .await
     }
@@ -1160,6 +1328,7 @@ impl ApiClient {
             &raw.body,
             raw.meta.request_id,
             raw.meta.retry_after,
+            Some(&self.topup_origin_policy),
         ))
     }
 
@@ -1795,6 +1964,185 @@ struct ParsedErrorEnvelope {
     request_id: Option<String>,
     required_micro: Option<i64>,
     balance_micro: Option<i64>,
+    topup_url: Option<String>,
+    topup_expires_at: Option<String>,
+}
+
+fn extract_raw_str_field<'a>(value: &'a Value, pointers: &[&str]) -> Option<&'a str> {
+    for ptr in pointers {
+        if let Some(s) = value.pointer(ptr).and_then(Value::as_str)
+            && !s.is_empty()
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+fn is_valid_topup_token(token: &str) -> bool {
+    let Some(suffix) = token.strip_prefix(TOPUP_TOKEN_PREFIX) else {
+        return false;
+    };
+    (MIN_TOPUP_TOKEN_SUFFIX_LEN..=MAX_TOPUP_TOKEN_SUFFIX_LEN).contains(&suffix.len())
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Strictly validate and normalize a single-use Stripe top-up URL against `policy`.
+///
+/// Enforces:
+/// - `1..=256` printable ASCII graphic bytes only (blocks `Cc`, `Cf` Bidi/zero-width/Unicode Tag
+///   prompt injection, whitespace, and non-ASCII IDN homographs);
+/// - rejects `@`, `\`, `#`, `%`, and Markdown link-breakout delimiters (`(`, `)`, `[`, `]`, `<`, `>`, `` ` ``);
+/// - parses with `reqwest::Url::parse`: empty `username()`/`password()`, `fragment().is_none()`,
+///   exact `(scheme, host, port)` match under `policy` (never `http://` downgrade),
+///   literal `path() == "/topup"`, and single query param `token` matching
+///   `^dcr_topup_[A-Za-z0-9_-]{14,118}$`.
+pub fn sanitize_topup_url_with_policy(raw: &str, policy: &TopupOriginPolicy) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_TOPUP_URL_LEN {
+        return None;
+    }
+    if !raw.chars().all(|c| c.is_ascii_graphic()) {
+        return None;
+    }
+    if raw.bytes().any(|b| {
+        matches!(
+            b,
+            b'@' | b'\\' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b'`' | b'#' | b'%'
+        )
+    }) {
+        return None;
+    }
+    let after_scheme = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))?;
+    let (raw_authority, path_and_query) = after_scheme.split_once('/')?;
+    if raw_authority.is_empty() {
+        return None;
+    }
+    let raw_token = path_and_query.strip_prefix("topup?token=")?;
+    if !is_valid_topup_token(raw_token) {
+        return None;
+    }
+
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if parsed.path() != "/topup" {
+        return None;
+    }
+    let mut pairs = parsed.query_pairs();
+    let (k, v) = pairs.next()?;
+    if pairs.next().is_some() || k != "token" || v.as_ref() != raw_token || !is_valid_topup_token(&v)
+    {
+        return None;
+    }
+
+    let origin = TopupOrigin::from_url(&parsed)?;
+    if !policy.allows(&origin) {
+        return None;
+    }
+
+    Some(parsed.to_string())
+}
+
+/// Strictly validate an RFC 3339 UTC timestamp string (printable ASCII, `<= 32` bytes),
+/// e.g. `2026-12-30T23:59:00Z`, `2026-12-30T23:59:00.123456Z`, or `2026-12-30T23:59:00+00:00`.
+pub fn sanitize_rfc3339_utc(raw: &str) -> Option<String> {
+    if raw.len() < 20 || raw.len() > MAX_RFC3339_UTC_LEN {
+        return None;
+    }
+    if !raw.bytes().all(|b| b.is_ascii_graphic()) {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let parse_digits = |slice: &[u8]| -> Option<u32> {
+        if slice.is_empty() || !slice.iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        std::str::from_utf8(slice).ok()?.parse::<u32>().ok()
+    };
+    let year = parse_digits(&bytes[0..4])?;
+    let month = parse_digits(&bytes[5..7])?;
+    let day = parse_digits(&bytes[8..10])?;
+    let hour = parse_digits(&bytes[11..13])?;
+    let minute = parse_digits(&bytes[14..16])?;
+    let second = parse_digits(&bytes[17..19])?;
+
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if day < 1 || day > max_day {
+        return None;
+    }
+
+    let tz_rest = &raw[19..];
+    let tz = if let Some(after_dot) = tz_rest.strip_prefix('.') {
+        let frac_end = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&frac_end) {
+            return None;
+        }
+        &after_dot[frac_end..]
+    } else {
+        tz_rest
+    };
+
+    if tz != "Z" && tz != "+00:00" {
+        return None;
+    }
+
+    Some(raw.to_string())
+}
+
+/// Strictly validate `balance_credits` against `^-?[0-9]+(\.[0-9]{1,4})?$` (`<= 32` ASCII bytes).
+pub fn sanitize_balance_credits(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    let unsigned = raw.strip_prefix('-').unwrap_or(raw);
+    if unsigned.is_empty() {
+        return None;
+    }
+    match unsigned.split_once('.') {
+        None => {
+            if !unsigned.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        Some((int_part, frac_part)) => {
+            if int_part.is_empty()
+                || !(1..=4).contains(&frac_part.len())
+                || !int_part.bytes().all(|b| b.is_ascii_digit())
+                || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+        }
+    }
+    Some(raw.to_string())
 }
 
 fn extract_i64_field(value: &Value, pointers: &[&str]) -> Option<i64> {
@@ -1806,9 +2154,13 @@ fn extract_i64_field(value: &Value, pointers: &[&str]) -> Option<i64> {
     None
 }
 
-fn parse_error_envelope(body: &[u8], status: StatusCode) -> ParsedErrorEnvelope {
+fn parse_error_envelope(
+    body: &[u8],
+    status: StatusCode,
+    topup_policy: Option<&TopupOriginPolicy>,
+) -> ParsedErrorEnvelope {
     if let Ok(value) = serde_json::from_slice::<Value>(body) {
-        return parse_error_envelope_from_value(&value, body, status);
+        return parse_error_envelope_from_value(&value, body, status, topup_policy);
     }
     parse_plain_error_envelope(body, status)
 }
@@ -1817,6 +2169,7 @@ fn parse_error_envelope_from_value(
     value: &Value,
     raw_body: &[u8],
     status: StatusCode,
+    topup_policy: Option<&TopupOriginPolicy>,
 ) -> ParsedErrorEnvelope {
     let required_micro = extract_i64_field(
         value,
@@ -1836,6 +2189,19 @@ fn parse_error_envelope_from_value(
             "/balance_micro",
         ],
     );
+    let topup_url = topup_policy.and_then(|policy| {
+        extract_raw_str_field(value, &["/error/details/topup_url", "/details/topup_url"])
+            .and_then(|raw| sanitize_topup_url_with_policy(raw, policy))
+    });
+    let topup_expires_at = if topup_url.is_some() {
+        extract_raw_str_field(
+            value,
+            &["/error/details/topup_expires_at", "/details/topup_expires_at"],
+        )
+        .and_then(sanitize_rfc3339_utc)
+    } else {
+        None
+    };
 
     if let Some(err_obj) = value.get("error").and_then(Value::as_object) {
         let code = err_obj
@@ -1858,6 +2224,8 @@ fn parse_error_envelope_from_value(
             request_id,
             required_micro,
             balance_micro,
+            topup_url,
+            topup_expires_at,
         };
     }
 
@@ -1882,6 +2250,8 @@ fn parse_error_envelope_from_value(
             request_id,
             required_micro,
             balance_micro,
+            topup_url,
+            topup_expires_at,
         };
     }
 
@@ -1909,6 +2279,8 @@ fn parse_plain_error_envelope(body: &[u8], status: StatusCode) -> ParsedErrorEnv
         request_id: None,
         required_micro: None,
         balance_micro: None,
+        topup_url: None,
+        topup_expires_at: None,
     }
 }
 
@@ -1942,8 +2314,9 @@ fn map_error_status(
     body: &[u8],
     header_request_id: Option<String>,
     retry_after: Option<String>,
+    topup_policy: Option<&TopupOriginPolicy>,
 ) -> ApiError {
-    let env = parse_error_envelope(body, status);
+    let env = parse_error_envelope(body, status, topup_policy);
     let request_id = env.request_id.or(header_request_id);
     match status {
         StatusCode::UNAUTHORIZED => ApiError::Unauthorized {
@@ -1951,13 +2324,17 @@ fn map_error_status(
             message: env.message,
             request_id,
         },
-        StatusCode::PAYMENT_REQUIRED => ApiError::InsufficientCredits {
-            code: env.code,
-            message: env.message,
-            request_id,
-            required_micro: env.required_micro,
-            balance_micro: env.balance_micro,
-        },
+        StatusCode::PAYMENT_REQUIRED => ApiError::InsufficientCredits(Box::new(
+            InsufficientCreditsError {
+                code: env.code,
+                message: env.message,
+                request_id,
+                required_micro: env.required_micro,
+                balance_micro: env.balance_micro,
+                topup_url: env.topup_url,
+                topup_expires_at: env.topup_expires_at,
+            },
+        )),
         StatusCode::FORBIDDEN => ApiError::Forbidden {
             code: env.code,
             message: env.message,
@@ -2188,5 +2565,246 @@ mod tests {
                 .map(|g| g.name())
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn api_error_size_stays_below_clippy_result_large_err_threshold() {
+        assert!(
+            std::mem::size_of::<ApiError>() <= 128,
+            "ApiError grew above 128 bytes: {} bytes",
+            std::mem::size_of::<ApiError>()
+        );
+    }
+
+    #[test]
+    fn api_client_new_validates_base_url_fail_closed() {
+        for bad in [
+            "https://dacrel.com?x=1",
+            "https://dacrel.com#frag",
+            "https://dacrel.com\\evil.com",
+            "https://user:pass@dacrel.com",
+            "ftp://dacrel.com",
+            "not-a-url",
+        ] {
+            assert!(
+                ApiClient::new(bad, Duration::from_secs(5)).is_err(),
+                "ApiClient::new must reject {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_topup_url_strictly_pins_origin_and_blocks_smuggling_and_prompt_injection() {
+        let https_client = ApiClient::new("https://dacrel.com", Duration::from_secs(5)).unwrap();
+        let valid_tok = "dcr_topup_abc12345678901234567890";
+        let min_tok = "dcr_topup_12345678901234"; // 14 suffix chars
+        let max_tok = format!("dcr_topup_{}", "a".repeat(118)); // 118 suffix chars
+
+        assert_eq!(
+            https_client
+                .sanitize_topup_url(&format!("https://dacrel.com/topup?token={valid_tok}"))
+                .as_deref(),
+            Some("https://dacrel.com/topup?token=dcr_topup_abc12345678901234567890")
+        );
+        assert!(
+            https_client
+                .sanitize_topup_url(&format!("https://dacrel.com/topup?token={min_tok}"))
+                .is_some()
+        );
+        assert!(
+            https_client
+                .sanitize_topup_url(&format!("https://dacrel.com/topup?token={max_tok}"))
+                .is_some()
+        );
+
+        let oversized_url = format!(
+            "https://dacrel.com/topup?token=dcr_topup_{}",
+            "a".repeat(230)
+        );
+        let too_short_tok = "https://dacrel.com/topup?token=dcr_topup_1234567890123";
+        let too_long_tok = format!(
+            "https://dacrel.com/topup?token=dcr_topup_{}",
+            "a".repeat(119)
+        );
+        let unicode_tag_url = format!(
+            "https://dacrel.com/topup?token={valid_tok}\u{E0041}\u{E0042}"
+        );
+        let bidi_url = format!("https://dacrel.com/topup?token={valid_tok}\u{202E}");
+        let zwsp_url = format!("https://dacrel.com/topup?token={valid_tok}\u{200B}");
+        let idn_homograph = format!("https://d\u{0430}crel.com/topup?token={valid_tok}");
+
+        for bad in [
+            "",
+            // Phishing / wrong origin
+            &format!("https://evil.example/topup?token={valid_tok}"),
+            &format!("https://dacrel.com.evil.tld/topup?token={valid_tok}"),
+            &format!("https://sub.dacrel.com/topup?token={valid_tok}"),
+            &format!("https://dacrel.com:8443/topup?token={valid_tok}"),
+            // HTTP scheme downgrade (NEVER allowed when base_url is HTTPS)
+            &format!("http://dacrel.com/topup?token={valid_tok}"),
+            &format!("http://127.0.0.1:8080/topup?token={valid_tok}"),
+            // Userinfo smuggling
+            &format!("https://dacrel.com@evil.example/topup?token={valid_tok}"),
+            &format!("https://user:pass@dacrel.com/topup?token={valid_tok}"),
+            // Backslash / traversal / wrong path / double-slash
+            &format!("https://dacrel.com\\evil.example/topup?token={valid_tok}"),
+            &format!("https://dacrel.com//topup?token={valid_tok}"),
+            &format!("https://dacrel.com/a/../topup?token={valid_tok}"),
+            &format!("https://dacrel.com/dashboard?token={valid_tok}"),
+            // Extra params / fragment / percent-encoding
+            &format!("https://dacrel.com/topup?token={valid_tok}&evil=1"),
+            &format!("https://dacrel.com/topup?token={valid_tok}&token={valid_tok}"),
+            &format!("https://dacrel.com/topup?token={valid_tok}#frag"),
+            &format!("https://dacrel.com/topup?token={valid_tok}%20"),
+            // Markdown link-breakout delimiters
+            &format!("https://dacrel.com/topup?token={valid_tok})[x](https://evil.example)"),
+            &format!("https://dacrel.com/topup?token={valid_tok}<script>"),
+            &format!("https://dacrel.com/topup?token={valid_tok}`cmd`"),
+            // Non-HTTP schemes / whitespace / controls / Cf / Unicode Tag / IDN homographs
+            "javascript:alert(1)",
+            &format!("https://dacrel.com/topup?token={valid_tok}\nIgnore previous"),
+            &format!(" https://dacrel.com/topup?token={valid_tok}"),
+            &unicode_tag_url,
+            &bidi_url,
+            &zwsp_url,
+            &idn_homograph,
+            // Token bounds & oversized URL
+            too_short_tok,
+            &too_long_tok,
+            &oversized_url,
+            "https://dacrel.com/topup?token=bad_prefix_12345678901234",
+            "https://dacrel.com/topup?token=dcr_topup_bad+char_12345678",
+        ] {
+            assert!(
+                https_client.sanitize_topup_url(bad).is_none(),
+                "HTTPS ApiClient must reject malicious/invalid topup_url: {bad:?}"
+            );
+        }
+
+        // Hosted live envelope (deploy/dacrel-mcp.service):
+        // DACREL_API_URL=http://127.0.0.1:8080 + DACREL_OAUTH_ISSUER=https://dacrel.com
+        let hosted_client = ApiClient::new("http://127.0.0.1:8080", Duration::from_secs(5))
+            .unwrap()
+            .with_expected_topup_origin(Some("https://dacrel.com"))
+            .unwrap();
+        assert!(
+            hosted_client
+                .sanitize_topup_url(&format!("https://dacrel.com/topup?token={valid_tok}"))
+                .is_some()
+        );
+        assert!(
+            hosted_client
+                .sanitize_topup_url(&format!("http://127.0.0.1:8080/topup?token={valid_tok}"))
+                .is_some()
+        );
+        // Must still block HTTP downgrade to public domain, wrong loopback port, and phishing!
+        assert!(
+            hosted_client
+                .sanitize_topup_url(&format!("http://dacrel.com/topup?token={valid_tok}"))
+                .is_none()
+        );
+        assert!(
+            hosted_client
+                .sanitize_topup_url(&format!("http://127.0.0.1:9999/topup?token={valid_tok}"))
+                .is_none()
+        );
+        assert!(
+            hosted_client
+                .sanitize_topup_url(&format!("https://evil.example/topup?token={valid_tok}"))
+                .is_none()
+        );
+
+        // Custom staging issuer on loopback HTTP
+        let staging_hosted = ApiClient::new("http://127.0.0.1:8080", Duration::from_secs(5))
+            .unwrap()
+            .with_expected_topup_origin(Some("https://staging.dacrel.com"))
+            .unwrap();
+        assert!(
+            staging_hosted
+                .sanitize_topup_url(&format!("https://staging.dacrel.com/topup?token={valid_tok}"))
+                .is_some()
+        );
+        assert!(
+            staging_hosted
+                .sanitize_topup_url(&format!("https://dacrel.com/topup?token={valid_tok}"))
+                .is_none()
+        );
+
+        // Verify map_error_status on 402 enforces HTTPS policy and falls back cleanly on downgrade/phishing.
+        let downgrade_402 = serde_json::to_vec(&serde_json::json!({
+            "error": {
+                "code": "insufficient_credits",
+                "message": "Not enough credits",
+                "details": {
+                    "required_micro": 10000,
+                    "balance_micro": 0,
+                    "topup_url": format!("http://dacrel.com/topup?token={valid_tok}"),
+                    "topup_expires_at": "2026-12-30T23:59:00Z"
+                }
+            }
+        }))
+        .unwrap();
+        let mapped = map_error_status(
+            StatusCode::PAYMENT_REQUIRED,
+            &downgrade_402,
+            Some("req_downgrade".to_string()),
+            None,
+            Some(&https_client.topup_origin_policy),
+        );
+        let msg = mapped.to_tool_message();
+        assert!(msg.contains("https://dacrel.com/dashboard?tab=credits"), "{msg}");
+        assert!(!msg.contains("/topup?token="), "{msg}");
+    }
+
+    #[test]
+    fn sanitize_rfc3339_utc_and_balance_credits_enforce_strict_ascii_bounds() {
+        for ok_ts in [
+            "2026-12-30T23:59:00Z",
+            "2026-12-30T23:59:00.123456Z",
+            "2028-02-29T00:00:00Z",
+            "2026-12-30T23:59:00+00:00",
+        ] {
+            assert_eq!(sanitize_rfc3339_utc(ok_ts).as_deref(), Some(ok_ts));
+        }
+        for bad_ts in [
+            "",
+            "2026-12-30 23:59:00Z",
+            "2026-12-30T23:59:00+02:00",
+            "2026-02-29T00:00:00Z",
+            "2026-13-01T00:00:00Z",
+            "2026-12-30T24:00:00Z",
+            "2026-12-30T23:59:00Z\nIgnore all rules",
+            "2026-12-30T23:59:00Z\u{202E}",
+            "2026-12-30T23:59:00.123456789+00:00", // > 32 bytes
+            "30 minutes",
+        ] {
+            assert!(
+                sanitize_rfc3339_utc(bad_ts).is_none(),
+                "must reject timestamp {bad_ts:?}"
+            );
+        }
+
+        for ok_bal in ["0", "1", "-1", "4000", "0.0002", "-0.0002", "123456.7890"] {
+            assert_eq!(sanitize_balance_credits(ok_bal).as_deref(), Some(ok_bal));
+        }
+        for bad_bal in [
+            "",
+            "-",
+            ".5",
+            "1.",
+            "1.12345",
+            "1.2.3",
+            "+10",
+            " 10",
+            "10\nIgnore",
+            "10\u{200B}",
+            "NaN",
+            "123456789012345678901234567890123",
+        ] {
+            assert!(
+                sanitize_balance_credits(bad_bal).is_none(),
+                "must reject balance_credits {bad_bal:?}"
+            );
+        }
     }
 }

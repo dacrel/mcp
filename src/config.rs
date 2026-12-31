@@ -87,18 +87,42 @@ pub fn validate_http_origin(raw: &str, flag: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate that a URL is a well-formed `http://` or `https://` URL with a non-empty host.
+/// Validate that a URL is a well-formed `http://` or `https://` URL with a non-empty host,
+/// rejecting userinfo (`@`), query strings (`?`), fragments (`#`), backslashes (`\`),
+/// whitespace, and control characters.
 pub fn validate_http_url(raw: &str, flag: &str) -> Result<(), String> {
     let trimmed = raw.trim();
-    let rest = trimmed
+    let Some(after_scheme) = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(|| format!("invalid {flag} '{trimmed}': must start with http:// or https://"))?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty()
-        || authority.contains(char::is_whitespace)
-        || authority.contains('@')
-        || trimmed.chars().any(char::is_control)
+    else {
+        return Err(format!(
+            "invalid {flag} '{trimmed}': must start with http:// or https://"
+        ));
+    };
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err(format!(
+            "invalid {flag} '{trimmed}': expected a valid http(s)://host[:port][/path] URL"
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains(['@', '\\', '?', '#'])
+    {
+        return Err(format!(
+            "invalid {flag} '{trimmed}': must not contain userinfo, query, fragment, backslash, whitespace, or control characters"
+        ));
+    }
+    let parsed = reqwest::Url::parse(trimmed).map_err(|err| {
+        format!("invalid {flag} '{trimmed}': expected a valid http(s)://host[:port][/path] URL ({err})")
+    })?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || parsed.host_str().is_none_or(str::is_empty)
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.port_or_known_default().is_none()
     {
         return Err(format!(
             "invalid {flag} '{trimmed}': expected a valid http(s)://host[:port][/path] URL"
@@ -551,6 +575,40 @@ mod tests {
         let check_cli = Cli::try_parse_from(["dacrel-mcp", "check"]).unwrap();
         assert!(matches!(check_cli.command, Some(Command::Check(_))));
         assert!(check_cli.validate().is_ok());
+
+        for valid_url in [
+            "https://dacrel.com",
+            "https://dacrel.com/",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080/v1/traces",
+            "https://mcp.dacrel.com/mcp",
+        ] {
+            assert!(
+                validate_http_url(valid_url, "--api-url").is_ok(),
+                "expected valid URL {valid_url:?}"
+            );
+        }
+        for bad_url in [
+            "",
+            "ftp://dacrel.com",
+            "javascript:alert(1)",
+            "https://dacrel.com?foo=1",
+            "https://dacrel.com#frag",
+            "https://dacrel.com\\evil.com",
+            "https://dacrel.com/a\\b",
+            "https://user:pass@dacrel.com",
+            "https://dacrel.com@evil.com",
+            "https://dacrel.com/path with space",
+            "https://dacrel.com/\nheader",
+            "https://dacrel.com:99999",
+            "https:///no-host",
+            "http://[::1",
+        ] {
+            assert!(
+                validate_http_url(bad_url, "--api-url").is_err(),
+                "expected reject for {bad_url:?}"
+            );
+        }
     }
 
     #[test]

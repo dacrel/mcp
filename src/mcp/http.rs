@@ -9,8 +9,9 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::header::{
     ACCEPT, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ALLOW, AUTHORIZATION,
-    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, RETRY_AFTER, VARY,
-    WWW_AUTHENTICATE,
+    CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HOST, LOCATION, ORIGIN, PRAGMA,
+    REFERRER_POLICY, RETRY_AFTER, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
 };
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -50,6 +51,7 @@ pub const DEFAULT_HEALTH_CACHE_TTL: Duration = Duration::from_secs(2);
 const MCP_SESSION_ID_HEADER: &str = "mcp-session-id";
 const MCP_PROTOCOL_VERSION_HEADER: &str = "mcp-protocol-version";
 const REQUEST_ID_HEADER: &str = "x-request-id";
+const CROSS_ORIGIN_RESOURCE_POLICY_HEADER: &str = "cross-origin-resource-policy";
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Supported OAuth 2.1 scopes advertised in protected-resource metadata,
 /// authorization-server metadata, and `WWW-Authenticate` challenges.
@@ -261,6 +263,16 @@ pub fn build_router_with_options(
     {
         allowed_origins.push(origin);
     }
+
+    let server = match oauth_issuer.as_deref() {
+        Some(issuer) if server.api().expected_topup_origin().is_none() => {
+            match server.clone().with_expected_topup_origin(Some(issuer)) {
+                Ok(updated) => updated,
+                Err(_) => server,
+            }
+        }
+        _ => server,
+    };
 
     let max_inflight = config.max_inflight.max(1);
     let state = Arc::new(AppState {
@@ -1966,7 +1978,29 @@ fn resolve_request_id(headers: &HeaderMap) -> String {
     format!("mcp_{}", Uuid::new_v4().simple())
 }
 
+fn attach_baseline_security_headers(headers: &mut HeaderMap, corp: &'static str) {
+    headers.insert(
+        X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    headers.insert(
+        HeaderName::from_static(CROSS_ORIGIN_RESOURCE_POLICY_HEADER),
+        HeaderValue::from_static(corp),
+    );
+}
+
 fn attach_request_id(headers: &mut HeaderMap, request_id: &str) {
+    headers
+        .entry(X_CONTENT_TYPE_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("nosniff"));
+    headers
+        .entry(X_FRAME_OPTIONS)
+        .or_insert_with(|| HeaderValue::from_static("DENY"));
+    headers
+        .entry(REFERRER_POLICY)
+        .or_insert_with(|| HeaderValue::from_static("no-referrer"));
     if let Ok(val) = HeaderValue::from_str(request_id) {
         headers.insert(HeaderName::from_static(REQUEST_ID_HEADER), val);
     }
@@ -1982,6 +2016,8 @@ fn attach_trace_id(headers: &mut HeaderMap, trace_id: Option<&str>) {
 
 fn attach_no_store_and_request_id(headers: &mut HeaderMap, request_id: &str) {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    attach_baseline_security_headers(headers, "same-origin");
     attach_request_id(headers, request_id);
 }
 
@@ -2264,6 +2300,10 @@ fn validate_json_accept(headers: &HeaderMap) -> Result<(), String> {
 }
 
 fn add_public_cors_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        HeaderName::from_static(CROSS_ORIGIN_RESOURCE_POLICY_HEADER),
+        HeaderValue::from_static("cross-origin"),
+    );
     headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     headers.insert(
         ACCESS_CONTROL_ALLOW_METHODS,

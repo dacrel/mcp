@@ -41,7 +41,14 @@ async fn main() -> ExitCode {
 
     let metrics = Arc::new(Metrics::new());
 
-    let client = match ApiClient::new_with_metrics(api_url, timeout, Arc::clone(&metrics)) {
+    let oauth_issuer = match cli.command {
+        Some(Command::Http(ref args)) => args.oauth_issuer.clone(),
+        _ => None,
+    };
+
+    let client = match ApiClient::new_with_metrics(api_url, timeout, Arc::clone(&metrics))
+        .and_then(|c| c.with_expected_topup_origin(oauth_issuer.as_deref()))
+    {
         Ok(client) => client,
         Err(err) => {
             eprintln!("dacrel-mcp: failed to initialize HTTP client: {err}");

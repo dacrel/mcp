@@ -83,7 +83,7 @@ dacrel-mcp check
 - **Search modes (`search_law`):**
   - **`fast` (2 credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
   - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
-- **Transparent pricing (0 credits for `list_sources`, `get_account_balance`, `dacrel://trust`, `dacrel://guide`):** 500 non-expiring free starter credits (no card), `2` cr/fast search, `6` cr/hybrid search, `1` cr/doc, `1` cr/citation check; custom top-ups from €5 (€5–€750, e.g. €5 = 667 cr; quick packs €15–€75), subscriptions from €50/mo (TVA non applicable, art. 293 B du CGI).
+- **Transparent pricing (0 credits for `list_sources`, `get_account_balance`, `top_up_credits`, `send_feedback`, `dacrel://trust`, `dacrel://guide`, `dacrel://skills/*`):** 500 non-expiring free starter credits (no card), `2` cr/fast search (`check_in_force`, `diff_versions`, `get_citations` = `2` cr), `6` cr/hybrid search, `1` cr/doc, `1` cr/citation check; custom top-ups from €5 (€5–€750, e.g. €5 = 667 cr; quick packs €15–€75), subscriptions from €50/mo (TVA non applicable, art. 293 B du CGI).
 
 ---
 
@@ -165,6 +165,7 @@ Add a custom remote MCP connector pointing to `https://mcp.dacrel.com/mcp` and a
 | `diff_versions` | Deterministic legal redline comparing a citation across `date_from`/`date_to` or two canonical `doc_id_a`/`doc_id_b` records. |
 | `list_sources` | List all 35 official corpora, publisher attributions, and document counts (0 credits). |
 | `get_account_balance` | Retrieve credit balance, live pricing, and 30-day usage summary (0 credits). |
+| `top_up_credits` | Generate a single-use Stripe top-up link for a quick pack (`pack_15`, `pack_30`, `pack_45`, `pack_75`) or custom whole-euro amount (`€5–€750`), with no dashboard login required and no payment charged until the user completes checkout (0 credits). |
 | `send_feedback` | Report a bug, missing document, or citation issue to the Dacrel team (0 credits; never include client PII). |
 
 > **Open-world appellate review rule (`include_fate: true`):** `normative_fate` separates verified `appellate_review` entries from untyped `higher_court_citations`. `no_recorded_review` means no appellate review was found in the indexed corpus — it does **not** imply a ruling was upheld or is final.

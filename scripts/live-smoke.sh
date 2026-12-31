@@ -25,7 +25,7 @@ Runs an end-to-end live smoke test of dacrel-mcp against DACREL_API_URL
   2. Unauthenticated `dacrel-mcp check` (0 credits)
   3. Unauthenticated `dacrel-mcp stdio` JSON-RPC 2.0 session:
      - initialize + notifications/initialized + ping
-     - tools/list (all 10 tools), prompts/list (3), resources/list (2),
+     - tools/list (all 11 tools), prompts/list (3), resources/list (2),
        resources/templates/list (1)
      - live tools/call list_sources (0 credits)
      - resources/read dacrel://guide and dacrel://sources (0 credits)
@@ -214,10 +214,11 @@ for tool in \
   diff_versions \
   list_sources \
   get_account_balance \
+  top_up_credits \
   send_feedback; do
   assert_contains "$R3" "\"name\":\"${tool}\"" "tools/list (${tool})"
 done
-pass "stdio tools/list (all 10 tools present)"
+pass "stdio tools/list (all 11 tools present)"
 
 R4="$(get_rpc_line "$STDIO_OUT" 4)"
 for prompt in research_french_law verify_legal_citation audit_legal_brief; do

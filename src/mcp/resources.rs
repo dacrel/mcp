@@ -365,9 +365,11 @@ Invoke these zero-required-argument MCP prompts directly (or paste the ready-to-
 3. **`quickstart_diff_versions`** — *Comparer deux versions d'un article (avant/après réforme)* (`diff_versions`):
    > Utilise Dacrel (diff_versions) pour comparer la rédaction de l'article L. 1235-3 du Code du travail entre le 2017-01-01 et le 2018-01-01 (barème Macron), affiche le diff mot à mot et résume les changements juridiques clés avec liens officiels.
 
-## Feedback (`send_feedback`)
+## Account, Top-Up & Feedback (`get_account_balance`, `top_up_credits`, `send_feedback`)
 
-Call `send_feedback` (0 credits) to report bugs, missing documents, or citation issues with the relevant `doc_id` or request ID. Never include client names or confidential case facts.
+- Call `get_account_balance` (0 credits) to check credit balance, pricing, and 30-day usage.
+- Call `top_up_credits` (0 credits) to generate a single-use Stripe checkout link (`pack_id` or whole-euro `amount_eur` `5..=750`, no dashboard login required; no charge occurs until the user completes checkout).
+- Call `send_feedback` (0 credits) to report bugs, missing documents, or citation issues with the relevant `doc_id` or request ID. Never include client names or confidential case facts.
 "#;
 
 const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel://trust`)
@@ -399,7 +401,7 @@ const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel:/
   - **`fast` (`2` credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
   - **`hybrid` (`6` credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Free starter grant:** **500 non-expiring free credits** upon signup at `https://dacrel.com/compte` (no credit card required).
-- **Zero-credit discovery tools:** `list_sources`, `get_account_balance`, `send_feedback`, and static MCP resources (`dacrel://guide`, `dacrel://trust`) cost **0 credits**.
+- **Zero-credit discovery & account tools:** `list_sources`, `get_account_balance`, `top_up_credits`, `send_feedback`, and static MCP resources (`dacrel://guide`, `dacrel://trust`, `dacrel://skills/*`) cost **0 credits**.
 - **Per-call metering:** `2` credits (`fast` search, `check_in_force`, `diff_versions`, `get_citations`), `6` credits (`hybrid` search), `1` credit (`get_document` / per batch item / per verified citation).
 - **Paid options (net, TVA non applicable, art. 293 B CGI):** Pay-as-you-go custom top-ups from **€5** (whole euros `€5–€750`, e.g. `€5 = 667 credits` at `€0.0075/cr`, or quick packs `€15–€75`); monthly subscriptions from **€50/mo** (`Essentiel`).
 

@@ -7,7 +7,7 @@ description: Research, cite-check, and redline official French and EU law via th
 
 Use this skill for any task involving French or European Union legislation, consolidated codes, case law, administrative rulings, tax doctrine & treaties, competition/financial/advisory decisions, labour-law guides, CNIL guidance, or verifying citations in a draft brief.
 
-Endpoint: `https://mcp.dacrel.com/mcp` (Hosted Streamable HTTP + OAuth 2.1, or local `dacrel-mcp stdio`). Exposes **10 MCP tools** across **35 official open-data corpora** (`LEGI`, `JORF`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `BOFIP`, `CNIL`, `EURLEX`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`, and more).
+Endpoint: `https://mcp.dacrel.com/mcp` (Hosted Streamable HTTP + OAuth 2.1, or local `dacrel-mcp stdio`). Exposes **11 MCP tools** across **35 official open-data corpora** (`LEGI`, `JORF`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `BOFIP`, `CNIL`, `EURLEX`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`, and more).
 
 ## Tool Selection
 
@@ -19,7 +19,7 @@ Endpoint: `https://mcp.dacrel.com/mcp` (Hosted Streamable HTTP + OAuth 2.1, or l
 | Search statutes, rulings, or doctrine | `search_law` | `mode` (`fast` \| `hybrid`), `date`, `decision_date_from`/`decision_date_to`, `authority_level` (`all` \| `published` \| `landmark`), `cites`, `sources`/`exclude`. Defaults to snippets + inline visas (`include_visas`) + `authority` badges. |
 | Read verbatim canonical full text | `get_documents_batch` / `get_document` | Prefer `get_documents_batch` (up to 25 items). Pass `include_fate: true` on `get_document` for `normative_fate`. Also available via `dacrel://doc/{source}/{id}`. |
 | Traverse case law or statutory visas | `get_citations` | `direction: "cited_by"` (`sort_by`, `date_from`, `per_source_limit`, `include_fate`) or `"cites"`. |
-| Inspect corpora, balance, or report an issue | `list_sources`, `get_account_balance`, `send_feedback` | 0 credits. Static resources: `dacrel://sources`, `dacrel://guide`. |
+| Inspect corpora, balance, top-up link, or report an issue | `list_sources`, `get_account_balance`, `top_up_credits`, `send_feedback` | 0 credits. `top_up_credits` mints a single-use Stripe link (`pack_id` or `amount_eur` `5..=750`, no charge until user completes checkout). Static resources: `dacrel://sources`, `dacrel://guide`, `dacrel://trust`, `dacrel://skills/*`. |
 
 ## Core Rules
 

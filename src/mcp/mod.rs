@@ -380,6 +380,12 @@ impl SerializedDispatchOutput {
 }
 
 #[derive(Debug, Clone)]
+struct SingleMessageDispatch {
+    output: SerializedDispatchOutput,
+    pending_low_credit_balance: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct DispatchOutput {
     /// JSON response to send back, or `None` if all incoming messages were notifications/responses.
     pub response: Option<Value>,
@@ -453,6 +459,14 @@ impl McpServer {
             max_batch_response_bytes: MAX_JSONRPC_BATCH_RESPONSE_BYTES,
             low_credit_tracker: Arc::new(LowCreditTracker::new()),
         }
+    }
+
+    pub fn with_expected_topup_origin(
+        mut self,
+        origin_url: Option<&str>,
+    ) -> Result<Self, crate::api_client::ApiError> {
+        self.api = self.api.with_expected_topup_origin(origin_url)?;
+        Ok(self)
     }
 
     /// Override the global maximum number of JSON-RPC batch items allowed to execute concurrently
@@ -638,13 +652,19 @@ impl McpServer {
                     );
                 }
 
-                let ordered_outputs: Vec<SerializedDispatchOutput> = if items.len() == 1 {
+                let mut ordered_outputs: Vec<SingleMessageDispatch> = if items.len() == 1 {
                     let item = items.into_iter().next().expect("non-empty batch");
                     let out = self
-                        .handle_single_message(item, bearer_token, request_id, session_id)
+                        .handle_single_message_inner(
+                            item,
+                            bearer_token,
+                            request_id,
+                            session_id,
+                            true,
+                        )
                         .await;
-                    if let Some(ref resp) = out.response
-                        && !out.upstream_unauthorized
+                    if let Some(ref resp) = out.output.response
+                        && !out.output.upstream_unauthorized
                     {
                         let budget = self.max_batch_response_bytes.saturating_sub(2);
                         if resp.measure_bytes_bounded(budget).is_none() {
@@ -720,16 +740,17 @@ impl McpServer {
                                     return None;
                                 }
                                 let out = server
-                                    .handle_single_message(
+                                    .handle_single_message_inner(
                                         item,
                                         token.as_deref(),
                                         Some(item_req_id.as_str()),
                                         session.as_deref(),
+                                        true,
                                     )
                                     .await;
                                 // Signal abort BEFORE dropping permits so no queued sibling task
                                 // can slip through and fire another upstream request on 401.
-                                if out.upstream_unauthorized {
+                                if out.output.upstream_unauthorized {
                                     batch_aborted.store(true, Ordering::Release);
                                 }
                                 Some((idx, out))
@@ -739,7 +760,7 @@ impl McpServer {
                         );
                     }
 
-                    let mut slots: Vec<Option<SerializedDispatchOutput>> = vec![None; total];
+                    let mut slots: Vec<Option<SingleMessageDispatch>> = vec![None; total];
                     // Account for outer JSON array brackets `[` and `]`.
                     let mut cumulative_bytes: usize = 2;
                     let mut response_count: usize = 0;
@@ -747,8 +768,8 @@ impl McpServer {
                     while let Some(joined) = join_set.join_next().await {
                         match joined {
                             Ok(Some((idx, out))) => {
-                                let is_unauth = out.upstream_unauthorized;
-                                if !is_unauth && let Some(ref resp) = out.response {
+                                let is_unauth = out.output.upstream_unauthorized;
+                                if !is_unauth && let Some(ref resp) = out.output.response {
                                     let sep_bytes = usize::from(response_count > 0);
                                     let remaining = self
                                         .max_batch_response_bytes
@@ -809,18 +830,21 @@ impl McpServer {
                             if slot.is_none()
                                 && let Some(id) = expected_ids[idx].clone()
                             {
-                                *slot = Some(SerializedDispatchOutput {
-                                    response: Some(JsonRpcResponse::Dynamic(jsonrpc_error(
-                                        id,
-                                        JSONRPC_INTERNAL_ERROR,
-                                        "Batch aborted: authentication failed (HTTP 401). Check DACREL_API_KEY or re-authenticate.",
-                                        None,
-                                    ))),
-                                    initialized: false,
-                                    upstream_unauthorized: true,
-                                    rpc_method: JsonRpcMethod::Batch.as_str(),
-                                    tool_name: ToolMetric::None.as_str(),
-                                    outcome: JsonRpcOutcome::Unauthorized.as_str(),
+                                *slot = Some(SingleMessageDispatch {
+                                    output: SerializedDispatchOutput {
+                                        response: Some(JsonRpcResponse::Dynamic(jsonrpc_error(
+                                            id,
+                                            JSONRPC_INTERNAL_ERROR,
+                                            "Batch aborted: authentication failed (HTTP 401). Check DACREL_API_KEY or re-authenticate.",
+                                            None,
+                                        ))),
+                                        initialized: false,
+                                        upstream_unauthorized: true,
+                                        rpc_method: JsonRpcMethod::Batch.as_str(),
+                                        tool_name: ToolMetric::None.as_str(),
+                                        outcome: JsonRpcOutcome::Unauthorized.as_str(),
+                                    },
+                                    pending_low_credit_balance: None,
                                 });
                             }
                         }
@@ -828,19 +852,43 @@ impl McpServer {
                     slots.into_iter().flatten().collect()
                 };
 
+                let upstream_unauthorized = ordered_outputs
+                    .iter()
+                    .any(|item| item.output.upstream_unauthorized);
+
+                // Commit deferred low-credit tracking ONLY after confirming the batch will not be
+                // aborted/dropped by an upstream HTTP 401 (or batch size overflow).
+                if !upstream_unauthorized {
+                    for item in &mut ordered_outputs {
+                        if let Some(balance_micro) = item.pending_low_credit_balance
+                            && let Some(JsonRpcResponse::Dynamic(ref mut resp_val)) =
+                                item.output.response
+                            && let Some(Value::String(text)) =
+                                resp_val.pointer_mut("/result/content/0/text")
+                            && let Some(note) = self.low_credit_tracker.check_and_record(
+                                bearer_token,
+                                session_id,
+                                balance_micro,
+                            )
+                        {
+                            append_low_credit_note(text, &note);
+                        }
+                    }
+                }
+
                 let mut responses = Vec::with_capacity(ordered_outputs.len());
                 let mut initialized = false;
-                let mut upstream_unauthorized = false;
-                let mut any_error = false;
-                for single in ordered_outputs {
+                let mut any_rpc_error = false;
+                let mut any_tool_error = false;
+                for item in ordered_outputs {
+                    let single = item.output;
                     if single.initialized {
                         initialized = true;
                     }
-                    if single.upstream_unauthorized {
-                        upstream_unauthorized = true;
-                    }
-                    if single.outcome != JsonRpcOutcome::Ok.as_str() {
-                        any_error = true;
+                    if single.outcome == JsonRpcOutcome::ToolError.as_str() {
+                        any_tool_error = true;
+                    } else if single.outcome != JsonRpcOutcome::Ok.as_str() {
+                        any_rpc_error = true;
                     }
                     if let Some(resp) = single.response {
                         responses.push(resp);
@@ -854,8 +902,10 @@ impl McpServer {
                 };
                 let outcome = if upstream_unauthorized {
                     JsonRpcOutcome::Unauthorized
-                } else if any_error {
+                } else if any_rpc_error {
                     JsonRpcOutcome::RpcError
+                } else if any_tool_error {
+                    JsonRpcOutcome::ToolError
                 } else {
                     JsonRpcOutcome::Ok
                 };
@@ -869,25 +919,37 @@ impl McpServer {
                 }
             }
             single_value => {
-                self.handle_single_message(single_value, bearer_token, request_id, session_id)
-                    .await
+                self.handle_single_message_inner(
+                    single_value,
+                    bearer_token,
+                    request_id,
+                    session_id,
+                    false,
+                )
+                .await
+                .output
             }
         }
     }
 
-    async fn handle_single_message(
+    async fn handle_single_message_inner(
         &self,
         raw: Value,
         bearer_token: Option<&str>,
         request_id: Option<&str>,
         session_id: Option<&str>,
-    ) -> SerializedDispatchOutput {
+        defer_low_credit: bool,
+    ) -> SingleMessageDispatch {
+        let wrap = |output| SingleMessageDispatch {
+            output,
+            pending_low_credit_balance: None,
+        };
         // Ignore JSON-RPC responses sent by clients (no "method" field, has "result" or "error").
         if let Some(obj) = raw.as_object()
             && !obj.contains_key("method")
             && (obj.contains_key("result") || obj.contains_key("error"))
         {
-            return self.notification_output();
+            return wrap(self.notification_output());
         }
 
         let raw_id = raw
@@ -898,20 +960,20 @@ impl McpServer {
         let req: JsonRpcRequest = match serde_json::from_value(raw) {
             Ok(req) => req,
             Err(err) => {
-                return self.rpc_err_output(
+                return wrap(self.rpc_err_output(
                     JsonRpcMethod::Invalid,
                     ToolMetric::None,
                     JsonRpcErrorKind::InvalidRequest,
                     raw_id,
                     format!("Invalid JSON-RPC request: {err}"),
                     None,
-                );
+                ));
             }
         };
 
         if req.jsonrpc != "2.0" {
             let id = req.id.unwrap_or(Value::Null);
-            return self.rpc_err_output(
+            return wrap(self.rpc_err_output(
                 JsonRpcMethod::Invalid,
                 ToolMetric::None,
                 JsonRpcErrorKind::InvalidRequest,
@@ -921,26 +983,26 @@ impl McpServer {
                     req.jsonrpc
                 ),
                 None,
-            );
+            ));
         }
 
         // Notifications have no `id` field at all (explicit `"id": null` is NOT a notification).
         let Some(id) = req.id else {
-            return self.notification_output();
+            return wrap(self.notification_output());
         };
 
         // Per MCP 2024-11-05..2025-11-25, RequestId MUST be a string or number and MUST NOT be null.
         // Unlike notifications (omitted `id`), an explicit `"id": null` MUST produce a JSON-RPC error
         // response (-32600 Invalid Request) instead of being silently swallowed as HTTP 202.
         if !(id.is_string() || id.is_number()) {
-            return self.rpc_err_output(
+            return wrap(self.rpc_err_output(
                 JsonRpcMethod::Invalid,
                 ToolMetric::None,
                 JsonRpcErrorKind::InvalidRequest,
                 Value::Null,
                 "JSON-RPC 'id' must be a string or number (null is not allowed in MCP).",
                 None,
-            );
+            ));
         }
 
         let method_metric = JsonRpcMethod::from_method_name(&req.method);
@@ -951,14 +1013,14 @@ impl McpServer {
                     None | Some(Value::Null) => None,
                     Some(Value::String(s)) => Some(s.as_str()),
                     Some(_) => {
-                        return self.rpc_err_output(
+                        return wrap(self.rpc_err_output(
                             method_metric,
                             ToolMetric::None,
                             JsonRpcErrorKind::InvalidParams,
                             id,
                             "initialize 'protocolVersion' must be a string (e.g. '2025-11-25').",
                             None,
-                        );
+                        ));
                     }
                 };
                 let client_name = req
@@ -972,25 +1034,25 @@ impl McpServer {
                 let mut out =
                     self.ok_static_output(method_metric, id, cached_initialize_json(negotiated));
                 out.initialized = true;
-                out
+                wrap(out)
             }
             "server/discover" => {
-                self.ok_static_output(method_metric, id, cached_discover_json())
+                wrap(self.ok_static_output(method_metric, id, cached_discover_json()))
             }
-            "ping" => self.ok_static_output(method_metric, id, STATIC_EMPTY_OBJECT_JSON),
-            "tools/list" => self.ok_static_output(method_metric, id, cached_tools_list_json()),
+            "ping" => wrap(self.ok_static_output(method_metric, id, STATIC_EMPTY_OBJECT_JSON)),
+            "tools/list" => wrap(self.ok_static_output(method_metric, id, cached_tools_list_json())),
             "tools/call" => {
                 let call_params: CallToolParams = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(_) => {
-                        return self.rpc_err_output(
+                        return wrap(self.rpc_err_output(
                             method_metric,
                             ToolMetric::None,
                             JsonRpcErrorKind::InvalidParams,
                             id,
                             "Invalid tools/call params: expected {\"name\": \"<tool>\", \"arguments\": {...}}.",
                             None,
-                        );
+                        ));
                     }
                 };
 
@@ -1006,15 +1068,19 @@ impl McpServer {
                 .await
                 {
                     Ok(mut tool_res) => {
+                        let mut pending_low_credit_balance = None;
                         if !tool_res.is_error
                             && let Some(balance_micro) = tool_res.balance_micro
-                            && let Some(note) = self.low_credit_tracker.check_and_record(
+                        {
+                            if defer_low_credit {
+                                pending_low_credit_balance = Some(balance_micro);
+                            } else if let Some(note) = self.low_credit_tracker.check_and_record(
                                 bearer_token,
                                 session_id,
                                 balance_micro,
-                            )
-                        {
-                            append_low_credit_note(&mut tool_res.text, &note);
+                            ) {
+                                append_low_credit_note(&mut tool_res.text, &note);
+                            }
                         }
                         let outcome = if tool_res.is_unauthorized {
                             self.metrics.record_jsonrpc_error(
@@ -1049,55 +1115,58 @@ impl McpServer {
                         }
                         result_map.insert("isError".to_string(), Value::Bool(tool_res.is_error));
                         let result = Value::Object(result_map);
-                        SerializedDispatchOutput {
-                            response: Some(JsonRpcResponse::Dynamic(jsonrpc_ok(id, result))),
-                            initialized: false,
-                            upstream_unauthorized: tool_res.is_unauthorized,
-                            rpc_method: method_metric.as_str(),
-                            tool_name: tool_metric.as_str(),
-                            outcome: outcome.as_str(),
+                        SingleMessageDispatch {
+                            output: SerializedDispatchOutput {
+                                response: Some(JsonRpcResponse::Dynamic(jsonrpc_ok(id, result))),
+                                initialized: false,
+                                upstream_unauthorized: tool_res.is_unauthorized,
+                                rpc_method: method_metric.as_str(),
+                                tool_name: tool_metric.as_str(),
+                                outcome: outcome.as_str(),
+                            },
+                            pending_low_credit_balance,
                         }
                     }
-                    Err(ToolDispatchError::UnknownTool(name)) => self.rpc_err_output(
+                    Err(ToolDispatchError::UnknownTool(name)) => wrap(self.rpc_err_output(
                         method_metric,
                         ToolMetric::Unknown,
                         JsonRpcErrorKind::InvalidParams,
                         id,
                         format!(
-                            "Unknown tool '{name}'. Available tools: search_law, get_document, get_documents_batch, get_citations, check_in_force, verify_citations, diff_versions, list_sources, get_account_balance, send_feedback."
+                            "Unknown tool '{name}'. Available tools: search_law, get_document, get_documents_batch, get_citations, check_in_force, verify_citations, diff_versions, list_sources, get_account_balance, top_up_credits, send_feedback."
                         ),
                         None,
-                    ),
-                    Err(ToolDispatchError::InvalidParams(msg)) => self.rpc_err_output(
+                    )),
+                    Err(ToolDispatchError::InvalidParams(msg)) => wrap(self.rpc_err_output(
                         method_metric,
                         tool_metric,
                         JsonRpcErrorKind::InvalidParams,
                         id,
                         msg,
                         None,
-                    ),
+                    )),
                 }
             }
             "prompts/list" => {
-                self.ok_static_output(method_metric, id, cached_prompts_list_json())
+                wrap(self.ok_static_output(method_metric, id, cached_prompts_list_json()))
             }
             "prompts/get" => {
                 let prompt_params: GetPromptParams = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(_) => {
-                        return self.rpc_err_output(
+                        return wrap(self.rpc_err_output(
                             method_metric,
                             ToolMetric::None,
                             JsonRpcErrorKind::InvalidParams,
                             id,
                             "Invalid prompts/get params: expected {\"name\": \"<prompt>\", \"arguments\": {...}}.",
                             None,
-                        );
+                        ));
                     }
                 };
 
                 let prompt_metric = PromptMetric::from_prompt_name(&prompt_params.name);
-                match get_prompt(&prompt_params.name, prompt_params.arguments) {
+                wrap(match get_prompt(&prompt_params.name, prompt_params.arguments) {
                     Ok(result) => {
                         self.metrics
                             .record_prompt_request(prompt_metric, JsonRpcOutcome::Ok);
@@ -1129,42 +1198,42 @@ impl McpServer {
                             None,
                         )
                     }
-                }
+                })
             }
             "resources/list" => {
-                self.ok_static_output(method_metric, id, cached_resources_list_json())
+                wrap(self.ok_static_output(method_metric, id, cached_resources_list_json()))
             }
             "resources/templates/list" => {
-                self.ok_static_output(method_metric, id, cached_resource_templates_list_json())
+                wrap(self.ok_static_output(method_metric, id, cached_resource_templates_list_json()))
             }
             "resources/read" => {
                 let read_params: ReadResourceParams = match serde_json::from_value(req.params) {
                     Ok(p) => p,
                     Err(_) => {
-                        return self.rpc_err_output(
+                        return wrap(self.rpc_err_output(
                             method_metric,
                             ToolMetric::None,
                             JsonRpcErrorKind::InvalidParams,
                             id,
                             "Invalid resources/read params: expected {\"uri\": \"dacrel://...\"}.",
                             None,
-                        );
+                        ));
                     }
                 };
 
                 let uri = read_params.uri.trim();
                 if uri.is_empty() {
-                    return self.rpc_err_output(
+                    return wrap(self.rpc_err_output(
                         method_metric,
                         ToolMetric::None,
                         JsonRpcErrorKind::InvalidParams,
                         id,
                         "resources/read 'uri' must be a non-empty string.",
                         None,
-                    );
+                    ));
                 }
 
-                match read_resource(&self.api, bearer_token, request_id, uri).await {
+                wrap(match read_resource(&self.api, bearer_token, request_id, uri).await {
                     Ok(result) => self.ok_output(method_metric, id, result),
                     Err(ResourceDispatchError::InvalidParams(msg)) => self.rpc_err_output(
                         method_metric,
@@ -1198,16 +1267,16 @@ impl McpServer {
                         msg,
                         None,
                     ),
-                }
+                })
             }
-            method => self.rpc_err_output(
+            method => wrap(self.rpc_err_output(
                 JsonRpcMethod::Unknown,
                 ToolMetric::None,
                 JsonRpcErrorKind::MethodNotFound,
                 id,
                 format!("Method not found: {method}"),
                 None,
-            ),
+            )),
         }
     }
 }

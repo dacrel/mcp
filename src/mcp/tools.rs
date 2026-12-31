@@ -7,8 +7,9 @@ use tracing::Instrument as _;
 
 use crate::api_client::{
     ApiClient, ApiError, BatchLookupRequest, CitedClaim, DiffRequest, FeedbackRequest, GraphRequest,
-    InForceRequest, LookupOutcome, LookupRequest, ResponseMetadata, SearchRequest, VerifyRequest,
-    micro_as_credits,
+    InForceRequest, LookupOutcome, LookupRequest, ResponseMetadata, SearchRequest,
+    TopupLinkRequest, VerifyRequest, micro_as_credits, sanitize_balance_credits,
+    sanitize_rfc3339_utc,
 };
 use crate::metrics::ToolMetric;
 
@@ -617,6 +618,34 @@ pub fn list_tool_definitions() -> Vec<Value> {
             }
         }),
         json!({
+            "name": "top_up_credits",
+            "title": "Top Up Dacrel Credits",
+            "description": "Generate a secure one-time Stripe top-up link for this Dacrel account (0 credits; no payment occurs until the user opens the link, accepts terms, and pays on Stripe). Optionally pre-select pack_id (pack_15, pack_30, pack_45, pack_75) or amount_eur (5..750).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "pack_id": {
+                        "type": "string",
+                        "enum": ["pack_15", "pack_30", "pack_45", "pack_75"],
+                        "description": "Optional pre-selected credit pack."
+                    },
+                    "amount_eur": {
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 750,
+                        "description": "Optional custom whole-euro amount (5-750 EUR HT, mutually exclusive with pack_id)."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            }
+        }),
+        json!({
             "name": "send_feedback",
             "title": "Send Feedback to Dacrel",
             "description": "Submit optional user feedback to Dacrel (0 credits; makes no changes to user accounts, billing, or legal records; omit PII).",
@@ -807,8 +836,13 @@ pub async fn execute_tool(
 
     async move {
         let args = match arguments {
-            Value::Null => json!({}),
-            other => other,
+            Value::Null => Value::Object(Map::new()),
+            Value::Object(map) => Value::Object(map),
+            _ => {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "Invalid {name} arguments: expected a JSON object."
+                )));
+            }
         };
 
         let result = match name {
@@ -826,6 +860,9 @@ pub async fn execute_tool(
             "list_sources" => handle_list_sources(client, bearer_token, request_id, args).await,
             "get_account_balance" => {
                 handle_get_account_balance(client, bearer_token, request_id, args).await
+            }
+            "top_up_credits" => {
+                handle_top_up_credits(client, bearer_token, request_id, args).await
             }
             "send_feedback" => handle_send_feedback(client, bearer_token, request_id, args).await,
             other => Err(ToolDispatchError::UnknownTool(other.to_string())),
@@ -2002,6 +2039,267 @@ async fn handle_get_account_balance(
         Ok(resp) => {
             let text = format_account_balance_response(&resp.data, &resp.meta);
             Ok(tool_ok_text(text))
+        }
+        Err(err) => Ok(tool_err_from_api(err)),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TopUpCreditsArgs {
+    #[serde(default)]
+    pack_id: Option<String>,
+    #[serde(default)]
+    amount_eur: Option<u32>,
+}
+
+const VALID_TOPUP_PACK_IDS: [&str; 4] = ["pack_15", "pack_30", "pack_45", "pack_75"];
+const MAX_TOPUP_PACKS: usize = 16;
+const MAX_TOPUP_PACK_LABEL_CHARS: usize = 96;
+
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00AD
+            | 0x034F
+            | 0x061C
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0xFEFF
+            | 0xE0000..=0xE007F
+    )
+}
+
+fn sanitize_topup_request_id(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 128 {
+        return None;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        .then(|| raw.to_string())
+}
+
+fn sanitize_topup_currency(raw: &str) -> Option<String> {
+    (raw.len() == 3 && raw.bytes().all(|b| b.is_ascii_alphabetic())).then(|| raw.to_string())
+}
+
+fn sanitize_topup_pack_id(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 32 {
+        return None;
+    }
+    raw.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        .then(|| raw.to_string())
+}
+
+fn sanitize_topup_pack_label(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.chars().count() > MAX_TOPUP_PACK_LABEL_CHARS {
+        return None;
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_control() || is_invisible_format_char(c))
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+fn sanitize_topup_packs(arr: &[Value]) -> Vec<Value> {
+    let mut out = Vec::with_capacity(arr.len().min(MAX_TOPUP_PACKS));
+    for item in arr.iter().take(MAX_TOPUP_PACKS) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = obj
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(sanitize_topup_pack_id)
+        else {
+            continue;
+        };
+        let mut clean = Map::with_capacity(8);
+        clean.insert("id".to_string(), Value::String(id));
+        if let Some(label) = obj
+            .get("label")
+            .and_then(Value::as_str)
+            .and_then(sanitize_topup_pack_label)
+        {
+            clean.insert("label".to_string(), Value::String(label));
+        }
+        for key in [
+            "amount_cents",
+            "credit_micro",
+            "credits",
+            "bonus_pct",
+            "bonus_credits_micro",
+        ] {
+            if let Some(n) = obj.get(key).and_then(Value::as_i64) {
+                clean.insert(key.to_string(), Value::from(n));
+            }
+        }
+        if let Some(cur) = obj
+            .get("currency")
+            .and_then(Value::as_str)
+            .and_then(sanitize_topup_currency)
+        {
+            clean.insert("currency".to_string(), Value::String(cur));
+        }
+        out.push(Value::Object(clean));
+    }
+    out
+}
+
+async fn handle_top_up_credits(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    raw_args: Value,
+) -> Result<ToolExecutionResult, ToolDispatchError> {
+    let args: TopUpCreditsArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid top_up_credits arguments: {e}"))
+    })?;
+
+    let pack_id = match args.pack_id {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !VALID_TOPUP_PACK_IDS.contains(&trimmed) {
+                return Err(ToolDispatchError::InvalidParams(format!(
+                    "top_up_credits: invalid pack_id '{trimmed}'. Expected one of: {}.",
+                    VALID_TOPUP_PACK_IDS.join(", ")
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+    };
+    if pack_id.is_some() && args.amount_eur.is_some() {
+        return Err(ToolDispatchError::InvalidParams(
+            "top_up_credits: pass either 'pack_id' or 'amount_eur', not both.".to_string(),
+        ));
+    }
+    if let Some(eur) = args.amount_eur
+        && !(5..=750).contains(&eur)
+    {
+        return Err(ToolDispatchError::InvalidParams(format!(
+            "top_up_credits: amount_eur ({eur}) must be an integer between 5 and 750."
+        )));
+    }
+
+    let req = TopupLinkRequest {
+        pack_id,
+        amount_eur: args.amount_eur,
+    };
+    match client.create_topup_link(bearer_token, request_id, &req).await {
+        Ok(resp) => {
+            let Some(obj) = resp.data.as_object() else {
+                return Ok(tool_err_from_api(ApiError::InvalidResponse(
+                    "topup-link response must be a JSON object".to_string(),
+                )));
+            };
+            let Some(url) = obj
+                .get("topup_url")
+                .and_then(Value::as_str)
+                .and_then(|raw| client.sanitize_topup_url(raw))
+            else {
+                return Ok(tool_err_from_api(ApiError::InvalidResponse(
+                    "topup-link response missing or invalid topup_url".to_string(),
+                )));
+            };
+            let Some(expires_at) = obj
+                .get("expires_at")
+                .and_then(Value::as_str)
+                .and_then(sanitize_rfc3339_utc)
+            else {
+                return Ok(tool_err_from_api(ApiError::InvalidResponse(
+                    "topup-link response missing or invalid expires_at".to_string(),
+                )));
+            };
+            let Some(balance_credits) = obj
+                .get("balance_credits")
+                .and_then(Value::as_str)
+                .and_then(sanitize_balance_credits)
+            else {
+                return Ok(tool_err_from_api(ApiError::InvalidResponse(
+                    "topup-link response missing or invalid balance_credits".to_string(),
+                )));
+            };
+
+            let resolved_request_id = obj
+                .get("request_id")
+                .and_then(Value::as_str)
+                .and_then(sanitize_topup_request_id)
+                .or_else(|| {
+                    resp.meta
+                        .request_id
+                        .as_deref()
+                        .and_then(sanitize_topup_request_id)
+                });
+
+            let mut structured = Map::with_capacity(12);
+            if let Some(ref rid) = resolved_request_id {
+                structured.insert("request_id".to_string(), Value::String(rid.clone()));
+            }
+            structured.insert("topup_url".to_string(), Value::String(url.clone()));
+            structured.insert("expires_at".to_string(), Value::String(expires_at.clone()));
+            if let Some(secs) = obj.get("expires_in_secs").and_then(Value::as_u64) {
+                structured.insert("expires_in_secs".to_string(), Value::from(secs));
+            }
+            if let Some(micro) = obj.get("balance_micro").and_then(Value::as_i64) {
+                structured.insert("balance_micro".to_string(), Value::from(micro));
+            }
+            structured.insert(
+                "balance_credits".to_string(),
+                Value::String(balance_credits.clone()),
+            );
+            if let Some(cur) = obj
+                .get("currency")
+                .and_then(Value::as_str)
+                .and_then(sanitize_topup_currency)
+            {
+                structured.insert("currency".to_string(), Value::String(cur));
+            }
+            if let Some(packs) = obj.get("packs").and_then(Value::as_array) {
+                structured.insert("packs".to_string(), Value::Array(sanitize_topup_packs(packs)));
+            }
+            if let Some(min_eur) = obj.get("custom_min_eur").and_then(Value::as_u64) {
+                structured.insert("custom_min_eur".to_string(), Value::from(min_eur));
+            }
+            if let Some(max_eur) = obj.get("custom_max_eur").and_then(Value::as_u64) {
+                structured.insert("custom_max_eur".to_string(), Value::from(max_eur));
+            }
+            match obj.get("suggested_pack_id") {
+                Some(Value::Null) => {
+                    structured.insert("suggested_pack_id".to_string(), Value::Null);
+                }
+                Some(Value::String(pid)) if VALID_TOPUP_PACK_IDS.contains(&pid.as_str()) => {
+                    structured.insert("suggested_pack_id".to_string(), Value::String(pid.clone()));
+                }
+                _ => {}
+            }
+            match obj.get("suggested_amount_eur") {
+                Some(Value::Null) => {
+                    structured.insert("suggested_amount_eur".to_string(), Value::Null);
+                }
+                Some(v) => {
+                    if let Some(eur) = v.as_u64()
+                        && (5..=750).contains(&eur)
+                    {
+                        structured.insert("suggested_amount_eur".to_string(), Value::from(eur));
+                    }
+                }
+                None => {}
+            }
+
+            let mut text = format!(
+                "One-time Stripe top-up link (no payment has been charged yet; share this link with the user in their language so they can review terms and complete checkout — no dashboard login required):\n{url}\nExpires at: {expires_at}\nCurrent balance: {balance_credits} credits\nFallback: https://dacrel.com/dashboard?tab=credits"
+            );
+            if let Some(ref rid) = resolved_request_id {
+                let _ = write!(text, "\nX-Request-Id: {rid}");
+            }
+            Ok(tool_ok(text, Value::Object(structured)))
         }
         Err(err) => Ok(tool_err_from_api(err)),
     }
@@ -4713,9 +5011,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_schemas_keep_ten_tools_and_expose_filters_and_include_fate() {
+    fn tool_schemas_keep_eleven_tools_and_expose_filters_and_include_fate() {
         let defs = list_tool_definitions();
-        assert_eq!(defs.len(), 10, "MCP tool surface MUST stay at exactly 10 tools");
+        assert_eq!(defs.len(), 11, "MCP tool surface MUST stay at exactly 11 tools");
         let names: Vec<&str> = defs
             .iter()
             .map(|d| d["name"].as_str().expect("tool name"))
@@ -4732,6 +5030,7 @@ mod tests {
                 "diff_versions",
                 "list_sources",
                 "get_account_balance",
+                "top_up_credits",
                 "send_feedback",
             ]
         );

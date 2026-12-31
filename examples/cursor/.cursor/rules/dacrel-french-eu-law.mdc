@@ -5,7 +5,7 @@ alwaysApply: false
 
 # Dacrel — French & EU Legal Verification Rules
 
-Use the `dacrel` MCP server (`https://mcp.dacrel.com/mcp`, 10 tools over OAuth 2.1) for French and European Union legal sources (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `ANQ`, `SEQ`, and more — 35 official open-data corpora total).
+Use the `dacrel` MCP server (`https://mcp.dacrel.com/mcp`, 11 tools over OAuth 2.1) for French and European Union legal sources (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `ANQ`, `SEQ`, and more — 35 official open-data corpora total).
 
 ## Mandatory Workflow Rules
 
