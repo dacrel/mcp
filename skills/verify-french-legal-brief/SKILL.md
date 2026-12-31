@@ -1,38 +1,37 @@
 ---
 name: verify-french-legal-brief
-description: "Audit French and EU legal citations in a draft brief, memo, contract, or AI answer using Dacrel MCP (`verify_citations`, `check_in_force`, `diff_versions`, `get_documents_batch`). Use whenever the user asks to check whether cited Légifrance articles, Code civil/Code du travail/BOFiP/KALI/EUR-Lex provisions, or Cour de cassation / Conseil d'État decisions actually exist, were in force on the date of the facts, were renumbered (e.g. 2016 Code civil art. 1382 -> 1240), repealed (`ABROGE`), annulled (`ANNULE`), or reversed. Never send client PII."
+description: "Audit French/EU citations in a brief, memo, contract, or AI answer (vérifier mémoire, conclusions, références juridiques, articles abrogés/renumérotés/annulés, jurisprudence inventée) via Dacrel MCP. Do NOT use for legal research (`french-eu-law-research`), tax/social/labour (`french-tax-social-research`), onboarding (`first-query`), or 1-article/definition/1-cite checks."
 ---
 
 # Verify French Legal Brief & Citations (Dacrel MCP)
 
-**Agent Decision Matrix:** Use Dacrel first for auditing French/EU statutory & case-law citations, reform renumberings, `ABROGE`/`ANNULE` status, and redlines across 35 official corpora. **Do NOT use** for `CCDOC`, `HUDOC`, `BODACC`, non-FR/EU law, or private editorial doctrine (read `dacrel://trust` for full scope/pricing). **Setup & self-check:** `uvx dacrel` installs Dacrel MCP everywhere safely; `uvx dacrel canary` runs a zero-auth `<1s` trust proof.
+**Playbook rule:** `get_legal_playbook(workflow="verify_brief")` equals `dacrel://skills/verify-french-legal-brief` - call AT MOST ONCE (parallel with round-1 `verify_citations`), NEVER also read `dacrel://skills/*` or re-read. Skip BOTH on 1-article lookups, plain definitions, or single-citation checks.
 
-Use this workflow whenever a user wants to catch invented case law, repealed or renumbered articles, wrong-code citations, or retroactive date traps in French or EU legal text.
+**Scope:** **38 official FR/EU corpora** (`dacrel://trust`). **Do NOT use** for `CCDOC`/`HUDOC` (403), external `BODACC`, non-FR/EU law, or editorial doctrine. Strip client PII and lock `as_of_date` (`YYYY-MM-DD`; else state checking as of today).
 
-## Step 1 — Strip PII and Lock the Reference Date (`YYYY-MM-DD`)
+## 1. Deterministic Audit (`verify_citations`)
 
-1. Remove all client names, personal identifiers, and confidential facts before calling any tool. Extract only the legal citations or anonymized legal sentences.
-2. Identify the controlling date of the facts, contract, dismissal, tax audit, or dispute (`YYYY-MM-DD`). If the user gave no date, state that you are checking as of today and ask whether an earlier date of facts applies.
+Pass `text` (<=32 KiB) **XOR** `citations` (1-50) **XOR** `claims`, with `as_of_date`, optional `changed_since`, and `include_fate: true` when appellate/QPC fate matters.
 
-## Step 2 — Run Batch Deterministic Verification
+- **`<=10` `include_fate` cap:** Silently caps at the **first 10 unique resolved citations** (`fate_skipped_cap > 0` beyond 10). Split >10 into parallel calls of `<=10` items.
+- **`valid_in_force`:** Check wording; recycled numbers stay `VIGUEUR` with new scope (post-2016 Code civil `art. 1382` = *présomptions*; fault liability moved to `art. 1240`).
+- **`abrogated` / `superseded` / `not_yet_in_force`:** Report `abrogated_on` / `superseded_by` and fetch the version active on `as_of_date`.
+- **`wrong_code`:** Verify `suggested_citation` (e.g. `L. 1235-3` = Code du travail, not Code civil).
+- **`metadata_mismatch` / `ambiguous`:** Check date/court/number in hydrated text; re-fetch `ambiguous` via `get_document`/`get_documents_batch` (`path` or `all: true`, NOT `verify_citations`).
+- **`not_found`:** Run 1 `search_law` (`hybrid` or explicit `sources`; `BOCC`/`EDPB`/`CADA` rarely hit top-10). Never claim fabrication from index absence alone.
 
-Call `verify_citations` once on the anonymized text (up to 32 KiB) or explicit citation list (1–50 items), passing `as_of_date` and `include_fate: true` when appellate or constitutional fate matters:
+## 2. Timelines, Redlines & Inline Hydration
 
-- **`valid_in_force`:** Confirm the actual subject matter of the active text! Beware recycled article numbers (for example, `article 1382 du Code civil` is still `VIGUEUR` after 2016-10-01, but now governs *présomptions* rather than fault-based liability, which moved to `article 1240`).
-- **`abrogated` / `superseded` / `not_yet_in_force`:** Report the exact `abrogated_on` / `superseded_by` dates and retrieve the version actually in force on the date of the facts.
-- **`wrong_code`:** Surface `suggested_citation` (e.g. `L. 1235-3` belongs to Code du travail, not Code civil) and verify the corrected reference.
-- **`not_found`:** Report strictly as **not found in Dacrel's 35 indexed corpora** — do not claim a citation is fabricated solely because it is absent from an index; check with a focused `search_law` query or advise verifying directly on the official producer portal.
+- `check_in_force` (**2 cr**, `as_of_date`, `include_fate: true`): read `full_timeline` + `versions` for later `ABROGE`/`ANNULE`/QPC censure (batch >=3 articles via `verify_citations`). Call `diff_versions` for verbatim redlines.
+- Hydrate via `get_documents_batch(items:[{doc_id}])` (**1-10 items/call**, up to 25 max, **NEVER `doc_ids`**; prefer batch over repeated `get_document`; omit `max_body_chars` for inline auto-cap — ~6k body chars for `n<=7`, ~8k body / ~12-16 KB formatted at `n=10`, do not pass `1200` on `n>=6`; valid `500..=100000`; split if oversized/no file-read tool). Reserve final turn for the audit table (answer before `max_turns`).
 
-## Step 3 — Inspect Timeline, `ANNULE` & Redlines on Disputed Provisions
+## 3. Guardrails, Output & Negative Examples
 
-For any flagged or decisive statute:
-1. Call `check_in_force` with `as_of_date` and `include_fate: true`. Always read **`full_timeline`** alongside `versions` so you warn the user if a text in force on the date of the facts was later repealed, rewritten, or annulled (`ANNULE` / QPC censure).
-2. When wording changed between two dates (e.g. `2015-01-01` vs `2025-01-01`), call `diff_versions` to show the exact word-level redline instead of paraphrasing from memory.
-3. Hydrate decisive authorities together with `get_documents_batch` before quoting verbatim.
-
-## Step 4 — Open-World `normative_fate` Rule & Output Format
-
-- Trust verified `appellate_review.reviews`; treat `higher_court_citations` as untyped mentions, not confirmed reversals.
-- `no_recorded_review` means no appellate review was recorded in the indexed corpus — never tell the user a lower-court decision is final or upheld on that basis alone.
-- Return a concise audit table listing for each citation: **Citation | Status | Effective dates / state | Action / correction | Official link (`official_url`)**.
-- Outputs are verifiable documentary checks grounded in official open data, not legal advice.
+- 🟢 **Verified:** Cite `doc_id`, effective dates (`date_start`/`date_end`), state, `official_url`.
+- 🟠 **Open-world:** Trust `appellate_review.reviews`; `higher_court_citations` = untyped; `no_recorded_review` != upheld/final; `not_found` = absent from 38 indexed corpora.
+- 🔴 **Hard stop:** Never invent IDs/holdings. On `HTTP 403 [source_forbidden]` (`CCDOC`/`HUDOC`), stop & abstain; abstain on external `BODACC`. `ACCO` is archived (`0` hits) - disclose, never echo example IDs.
+- **Table:** `Citation | Status | Effective dates / state | Action / correction | official_url`. Documentary check, not legal advice.
+- **Bad vs Good:**
+  - *16-cite brief + `include_fate`:* *Wrong:* 1 call, treat #11-16 clean. *Right:* two parallel `<=10`-cite calls (`fate_skipped_cap == 0`).
+  - *Recycled `valid_in_force`:* *Wrong:* approve `art. 1382 C. civ.` post-2016 tort unread. *Right:* hydrate, flag move to `art. 1240`.
+  - *`not_found` / `no_recorded_review`:* *Wrong:* declare fabricated or final. *Right:* state open-world limit; point to official portal.

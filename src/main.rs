@@ -6,7 +6,7 @@ use clap::Parser;
 use dacrel_mcp::api_client::ApiClient;
 use dacrel_mcp::config::{Cli, Command, StdioArgs, check_process_env};
 use dacrel_mcp::logging::init_logging_with_otlp;
-use dacrel_mcp::mcp::McpServer;
+use dacrel_mcp::mcp::{McpServer, RuntimeConfig};
 use dacrel_mcp::mcp::http::{HttpServerConfig, parse_allowed_origins, run_http};
 use dacrel_mcp::mcp::stdio::run_stdio;
 use dacrel_mcp::metrics::Metrics;
@@ -26,6 +26,14 @@ async fn main() -> ExitCode {
         eprintln!("dacrel-mcp: {err}");
         return ExitCode::from(2);
     }
+
+    let runtime_config = match RuntimeConfig::from_env() {
+        Ok(cfg) => Arc::new(cfg),
+        Err(err) => {
+            eprintln!("dacrel-mcp: {err}");
+            return ExitCode::from(2);
+        }
+    };
 
     let api_url = cli.normalized_api_url();
     let timeout = cli.timeout();
@@ -57,7 +65,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let server = McpServer::with_metrics(client, metrics);
+    let server = McpServer::with_metrics(client, metrics).with_runtime_config(runtime_config);
 
     let result = match cli.command.unwrap_or(Command::Stdio(StdioArgs::default())) {
         Command::Stdio(args) => {

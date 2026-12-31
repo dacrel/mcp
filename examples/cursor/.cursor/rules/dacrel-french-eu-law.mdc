@@ -1,11 +1,11 @@
 ---
-description: "French and EU legal research, citation verification, BOFiP tax doctrine, KALI collective bargaining agreements, and statutory version diffs via the Dacrel MCP server (35 official open-data corpora). Use whenever auditing French legal citations, checking in-force status on a date, or drafting French/EU legal analyses."
+description: "French and EU legal research, citation verification, BOFiP tax doctrine, KALI collective bargaining agreements, and statutory version diffs via the Dacrel MCP server (38 official open-data corpora). Use whenever auditing French legal citations, checking in-force status on a date, or drafting French/EU legal analyses."
 alwaysApply: false
 ---
 
 # Dacrel — French & EU Legal Verification Rules
 
-Use the `dacrel` MCP server (`https://mcp.dacrel.com/mcp`, 11 tools over OAuth 2.1) for French and European Union legal sources (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `ANQ`, `SEQ`, and more — 35 official open-data corpora total).
+Use the `dacrel` MCP server (`https://mcp.dacrel.com/mcp`, 12 tools over OAuth 2.1) for French and European Union legal sources (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `ANQ`, `SEQ`, and more — 38 official open-data corpora total).
 
 ## Mandatory Workflow Rules
 

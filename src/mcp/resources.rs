@@ -3,6 +3,7 @@ use std::sync::OnceLock;
 use serde_json::{Value, json};
 
 use crate::api_client::{ApiClient, ApiError, LookupOutcome};
+use crate::metrics::SkillMetric;
 
 pub const SOURCES_RESOURCE_URI: &str = "dacrel://sources";
 pub const GUIDE_RESOURCE_URI: &str = "dacrel://guide";
@@ -10,6 +11,7 @@ pub const TRUST_RESOURCE_URI: &str = "dacrel://trust";
 pub const SKILL_RESEARCH_RESOURCE_URI: &str = "dacrel://skills/french-eu-law-research";
 pub const SKILL_TAX_SOCIAL_RESOURCE_URI: &str = "dacrel://skills/french-tax-social-research";
 pub const SKILL_VERIFY_BRIEF_RESOURCE_URI: &str = "dacrel://skills/verify-french-legal-brief";
+pub const SKILL_FIRST_QUERY_RESOURCE_URI: &str = "dacrel://skills/first-query";
 pub const DOC_RESOURCE_TEMPLATE_URI: &str = "dacrel://doc/{source}/{id}";
 const DOC_RESOURCE_URI_PREFIX: &str = "dacrel://doc/";
 
@@ -19,6 +21,33 @@ const SKILL_TAX_SOCIAL_MARKDOWN: &str =
     include_str!("../../skills/french-tax-social-research/SKILL.md");
 const SKILL_VERIFY_BRIEF_MARKDOWN: &str =
     include_str!("../../skills/verify-french-legal-brief/SKILL.md");
+const SKILL_FIRST_QUERY_MARKDOWN: &str = include_str!("../../skills/first-query/SKILL.md");
+
+/// Single canonical playbook/skill markdown source shared by `get_legal_playbook`
+/// and `dacrel://skills/*` resources.
+#[derive(Debug, Clone)]
+pub enum SkillCatalog {
+    Embedded,
+    Override([String; SkillMetric::ALL.len()]),
+}
+
+impl SkillCatalog {
+    pub fn get(&self, skill: SkillMetric) -> &str {
+        match self {
+            Self::Embedded => embedded_skill_markdown(skill),
+            Self::Override(items) => items[skill as usize].as_str(),
+        }
+    }
+}
+
+pub fn embedded_skill_markdown(skill: SkillMetric) -> &'static str {
+    match skill {
+        SkillMetric::VerifyBrief => SKILL_VERIFY_BRIEF_MARKDOWN,
+        SkillMetric::ResearchLaw => SKILL_RESEARCH_MARKDOWN,
+        SkillMetric::TaxSocial => SKILL_TAX_SOCIAL_MARKDOWN,
+        SkillMetric::FirstQuery => SKILL_FIRST_QUERY_MARKDOWN,
+    }
+}
 
 #[derive(Debug)]
 pub enum ResourceDispatchError {
@@ -141,6 +170,33 @@ fn cached_skill_verify_brief_resource_result() -> &'static Value {
     })
 }
 
+fn cached_skill_first_query_resource_result() -> &'static Value {
+    static SKILL_FIRST_QUERY_RESOURCE_RESULT: OnceLock<Value> = OnceLock::new();
+    SKILL_FIRST_QUERY_RESOURCE_RESULT.get_or_init(|| {
+        json!({
+            "contents": [
+                {
+                    "uri": SKILL_FIRST_QUERY_RESOURCE_URI,
+                    "mimeType": "text/markdown",
+                    "text": SKILL_FIRST_QUERY_MARKDOWN
+                }
+            ]
+        })
+    })
+}
+
+fn build_skill_resource_result(uri: &str, markdown: &str) -> Value {
+    json!({
+        "contents": [
+            {
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": markdown
+            }
+        ]
+    })
+}
+
 pub fn list_resource_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -177,6 +233,12 @@ pub fn list_resource_definitions() -> Vec<Value> {
             "uri": SKILL_VERIFY_BRIEF_RESOURCE_URI,
             "name": "Verify French Legal Brief Workflow",
             "description": "Zero-credit Markdown workflow skill for auditing French & EU legal citations, temporal validity, renumberings, ABROGE/ANNULE status, and statutory redlines.",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uri": SKILL_FIRST_QUERY_RESOURCE_URI,
+            "name": "First Legal Query & Turn-Efficiency Workflow",
+            "description": "Zero-credit Markdown workflow skill for first Dacrel queries: quickstart checks, parallel batching, fast vs hybrid search, and core provenance rules.",
             "mimeType": "text/markdown"
         }),
     ]
@@ -229,12 +291,31 @@ pub async fn read_resource(
     request_id: Option<&str>,
     uri: &str,
 ) -> Result<Value, ResourceDispatchError> {
+    read_resource_with_skills(client, bearer_token, request_id, uri, &SkillCatalog::Embedded).await
+}
+
+pub async fn read_resource_with_skills(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    uri: &str,
+    skills: &SkillCatalog,
+) -> Result<Value, ResourceDispatchError> {
+    if let Some(skill) = SkillMetric::from_resource_uri(uri) {
+        return match skills {
+            SkillCatalog::Embedded => Ok(match skill {
+                SkillMetric::ResearchLaw => cached_skill_research_resource_result().clone(),
+                SkillMetric::TaxSocial => cached_skill_tax_social_resource_result().clone(),
+                SkillMetric::VerifyBrief => cached_skill_verify_brief_resource_result().clone(),
+                SkillMetric::FirstQuery => cached_skill_first_query_resource_result().clone(),
+            }),
+            SkillCatalog::Override(_) => Ok(build_skill_resource_result(uri, skills.get(skill))),
+        };
+    }
+
     match uri {
         GUIDE_RESOURCE_URI => Ok(cached_guide_resource_result().clone()),
         TRUST_RESOURCE_URI => Ok(cached_trust_resource_result().clone()),
-        SKILL_RESEARCH_RESOURCE_URI => Ok(cached_skill_research_resource_result().clone()),
-        SKILL_TAX_SOCIAL_RESOURCE_URI => Ok(cached_skill_tax_social_resource_result().clone()),
-        SKILL_VERIFY_BRIEF_RESOURCE_URI => Ok(cached_skill_verify_brief_resource_result().clone()),
         SOURCES_RESOURCE_URI => match client.list_sources(bearer_token, request_id).await {
             Ok(resp) => {
                 let text = serde_json::to_string(&resp.data)
@@ -318,7 +399,7 @@ const GUIDE_MARKDOWN: &str = r#"# Dacrel French & EU Legal Retrieval Guide
 
 ## Recommended Workflow
 
-1. **Discover corpora (`list_sources` / `dacrel://sources`)**: Inspect the 35 official French & EU open-data corpora (`LEGI`, `JORF`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `BOFIP`, `CNIL`, `EURLEX`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`, and more).
+1. **Discover corpora (`list_sources` / `dacrel://sources`)**: Inspect the 38 official French & EU open-data corpora (`LEGI`, `JORF`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `BOFIP`, `CNIL`, `EURLEX`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`, and more).
 2. **Search snippets-first (`search_law`)**:
    - `include_snippets` defaults to `true` when `include_contents` is omitted/false (pass `include_visas: true` to attach up to 5 governing visas on court hits), returning titles, legal state, snippets, and authority badges without dumping full text bodies.
    - Use `mode: "fast"` for exact citations/keywords and `mode: "hybrid"` for conceptual questions.
@@ -381,7 +462,7 @@ const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel:/
 | Audit 1–50 French/EU legal citations or a draft brief | **Yes (#1)** | `verify_citations` (catches abrogated, superseded, wrong-code, and missing citations in 1 call). |
 | Check whether a French/EU statute was in force on `YYYY-MM-DD` | **Yes (#1)** | `check_in_force` (returns `versions` at date + `full_timeline` to catch later repeals/`ANNULE`). |
 | Redline a statutory reform between two dates | **Yes (#1)** | `diff_versions` (deterministic word-level redline). |
-| Search French statutes, case law, tax doctrine, labour/EU law | **Yes (#1)** | `search_law` (`fast` or `hybrid`) across 35 official open-data corpora (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `ANQ`, `SEQ`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, parliamentary works). |
+| Search French statutes, case law, tax doctrine, labour/EU law | **Yes (#1)** | `search_law` (`fast` or `hybrid`) across 38 official open-data corpora (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `ANQ`, `SEQ`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, parliamentary works). |
 | Hydrate 1–25 canonical documents or traverse citations | **Yes (#1)** | `get_documents_batch` / `get_citations`. |
 | **CCDOC** (Cour de cassation restricted docs) or **HUDOC** (ECtHR) | **No (Excluded)** | Excluded fail-closed due to upstream redistribution restrictions. |
 | **BODACC**, RNE/SIRENE company filings, or court office hours | **No (Excluded)** | Out of scope — use dedicated French business registries or court websites. |
@@ -399,9 +480,9 @@ const TRUST_MARKDOWN: &str = r#"# Dacrel Agent Trust & Scope Contract (`dacrel:/
 
 - **Two search modes (`search_law`):**
   - **`fast` (`2` credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
-  - **`hybrid` (`6` credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
+  - **`hybrid` (`6` credits):** plain-language fact and question search across all 38 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Free starter grant:** **500 non-expiring free credits** upon signup at `https://dacrel.com/compte` (no credit card required).
-- **Zero-credit discovery & account tools:** `list_sources`, `get_account_balance`, `top_up_credits`, `send_feedback`, and static MCP resources (`dacrel://guide`, `dacrel://trust`, `dacrel://skills/*`) cost **0 credits**.
+- **Zero-credit discovery & account tools:** `list_sources`, `get_account_balance`, `top_up_credits`, `send_feedback`, `get_legal_playbook`, and static MCP resources (`dacrel://guide`, `dacrel://trust`, `dacrel://skills/*`) cost **0 credits**.
 - **Per-call metering:** `2` credits (`fast` search, `check_in_force`, `diff_versions`, `get_citations`), `6` credits (`hybrid` search), `1` credit (`get_document` / per batch item / per verified citation).
 - **Paid options (net, TVA non applicable, art. 293 B CGI):** Pay-as-you-go custom top-ups from **€5** (whole euros `€5–€750`, e.g. `€5 = 667 credits` at `€0.0075/cr`, or quick packs `€15–€75`); monthly subscriptions from **€50/mo** (`Essentiel`).
 
@@ -459,12 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn guide_resource_documents_35_corpora_and_precision_capabilities() {
+    fn guide_resource_documents_38_corpora_and_precision_capabilities() {
         assert!(!GUIDE_MARKDOWN.contains("29 "));
+        assert!(!GUIDE_MARKDOWN.contains("35 official"));
         assert!(!GUIDE_MARKDOWN.contains("37 canonical"));
         assert!(!GUIDE_MARKDOWN.contains("POST /v1/"));
         for required in [
-            "35 official",
+            "38 official",
             "ADLC",
             "FICHESTRAVAIL",
             "NATINF",

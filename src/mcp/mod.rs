@@ -20,17 +20,21 @@ use tracing::instrument::WithSubscriber as _;
 use uuid::Uuid;
 
 use crate::api_client::ApiClient;
+use crate::config::{load_instructions_file, load_skills_dir, parse_runtime_env_overrides};
 use crate::mcp::prompts::{
     PromptDispatchError, cached_prompts_list_json, cached_starter_prompts_metadata, get_prompt,
 };
 use crate::mcp::resources::{
-    ResourceDispatchError, cached_resource_templates_list_json, cached_resources_list_json,
-    read_resource,
+    ResourceDispatchError, SkillCatalog, cached_resource_templates_list_json,
+    cached_resources_list_json, read_resource_with_skills,
 };
-use crate::mcp::tools::{ToolDispatchError, cached_tools_list_json, execute_tool};
+use crate::mcp::tools::{
+    ToolDispatchError, cached_tools_list_json, cached_tools_list_json_without_playbook,
+    execute_tool_with_context,
+};
 use crate::metrics::{
     JsonRpcErrorKind, JsonRpcMethod, JsonRpcOutcome, McpClientKind, Metrics, PromptMetric,
-    ToolMetric,
+    SkillMetric, SkillReadVia, ToolMetric,
 };
 
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
@@ -215,6 +219,55 @@ fn append_low_credit_note(text: &mut String, note: &str) {
     text.push_str(note);
 }
 
+/// Optional runtime configuration loaded fail-closed from prototype env overrides
+/// (`DACREL_MCP_SKILLS_DIR`, `DACREL_MCP_INSTRUCTIONS_FILE`, `DACREL_MCP_DISABLE_PLAYBOOK_TOOL`).
+#[derive(Debug, Clone)]
+pub struct RuntimeConfig {
+    pub skills: SkillCatalog,
+    pub instructions: Option<String>,
+    pub playbook_tool_enabled: bool,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            skills: SkillCatalog::Embedded,
+            instructions: None,
+            playbook_tool_enabled: true,
+        }
+    }
+}
+
+impl RuntimeConfig {
+    pub fn from_env() -> Result<Self, String> {
+        Self::from_env_iter(std::env::vars_os())
+    }
+
+    pub fn from_env_iter<I>(vars: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    {
+        let raw = parse_runtime_env_overrides(vars)?;
+        let skills = match raw.skills_dir {
+            Some(ref dir) => SkillCatalog::Override(load_skills_dir(dir)?),
+            None => SkillCatalog::Embedded,
+        };
+        let instructions = match raw.instructions_file {
+            Some(ref path) => Some(load_instructions_file(path)?),
+            None => None,
+        };
+        Ok(Self {
+            skills,
+            instructions,
+            playbook_tool_enabled: raw.playbook_tool_enabled,
+        })
+    }
+
+    pub fn instructions(&self) -> &str {
+        self.instructions.as_deref().unwrap_or(MCP_INSTRUCTIONS)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct McpServer {
     api: ApiClient,
@@ -222,6 +275,7 @@ pub struct McpServer {
     batch_semaphore: Arc<Semaphore>,
     max_batch_response_bytes: usize,
     low_credit_tracker: Arc<LowCreditTracker>,
+    runtime_config: Arc<RuntimeConfig>,
 }
 
 const STATIC_OK_PREFIX: &[u8] = br#"{"id":"#;
@@ -447,6 +501,7 @@ impl McpServer {
             batch_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_BATCH_ITEMS)),
             max_batch_response_bytes: MAX_JSONRPC_BATCH_RESPONSE_BYTES,
             low_credit_tracker: Arc::new(LowCreditTracker::new()),
+            runtime_config: Arc::new(RuntimeConfig::default()),
         }
     }
 
@@ -458,6 +513,7 @@ impl McpServer {
             batch_semaphore: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_BATCH_ITEMS)),
             max_batch_response_bytes: MAX_JSONRPC_BATCH_RESPONSE_BYTES,
             low_credit_tracker: Arc::new(LowCreditTracker::new()),
+            runtime_config: Arc::new(RuntimeConfig::default()),
         }
     }
 
@@ -467,6 +523,15 @@ impl McpServer {
     ) -> Result<Self, crate::api_client::ApiError> {
         self.api = self.api.with_expected_topup_origin(origin_url)?;
         Ok(self)
+    }
+
+    pub fn with_runtime_config(mut self, runtime_config: Arc<RuntimeConfig>) -> Self {
+        self.runtime_config = runtime_config;
+        self
+    }
+
+    pub fn runtime_config(&self) -> &RuntimeConfig {
+        &self.runtime_config
     }
 
     /// Override the global maximum number of JSON-RPC batch items allowed to execute concurrently
@@ -1031,16 +1096,34 @@ impl McpServer {
                 let client_kind = McpClientKind::from_client_name(client_name);
                 self.metrics.record_client_initialize(client_kind);
                 let negotiated = negotiate_protocol_version(requested_version);
-                let mut out =
-                    self.ok_static_output(method_metric, id, cached_initialize_json(negotiated));
+                let mut out = match self.runtime_config.instructions.as_deref() {
+                    None => self.ok_static_output(method_metric, id, cached_initialize_json(negotiated)),
+                    Some(instructions) => self.ok_output(
+                        method_metric,
+                        id,
+                        build_initialize_result_with_instructions(negotiated, instructions),
+                    ),
+                };
                 out.initialized = true;
                 wrap(out)
             }
-            "server/discover" => {
-                wrap(self.ok_static_output(method_metric, id, cached_discover_json()))
-            }
+            "server/discover" => match self.runtime_config.instructions.as_deref() {
+                None => wrap(self.ok_static_output(method_metric, id, cached_discover_json())),
+                Some(instructions) => wrap(self.ok_output(
+                    method_metric,
+                    id,
+                    build_discover_result_with_instructions(instructions),
+                )),
+            },
             "ping" => wrap(self.ok_static_output(method_metric, id, STATIC_EMPTY_OBJECT_JSON)),
-            "tools/list" => wrap(self.ok_static_output(method_metric, id, cached_tools_list_json())),
+            "tools/list" => {
+                let json_bytes = if self.runtime_config.playbook_tool_enabled {
+                    cached_tools_list_json()
+                } else {
+                    cached_tools_list_json_without_playbook()
+                };
+                wrap(self.ok_static_output(method_metric, id, json_bytes))
+            }
             "tools/call" => {
                 let call_params: CallToolParams = match serde_json::from_value(req.params) {
                     Ok(p) => p,
@@ -1058,17 +1141,24 @@ impl McpServer {
 
                 let tool_metric = ToolMetric::from_tool_name(&call_params.name);
 
-                match execute_tool(
+                match execute_tool_with_context(
                     &self.api,
                     bearer_token,
                     request_id,
                     &call_params.name,
                     call_params.arguments,
+                    &self.runtime_config.skills,
+                    self.runtime_config.playbook_tool_enabled,
                 )
                 .await
                 {
-                    Ok(mut tool_res) => {
+                    Ok((mut tool_res, skill_read)) => {
                         let mut pending_low_credit_balance = None;
+                        if !tool_res.is_error
+                            && let Some(skill) = skill_read
+                        {
+                            self.metrics.record_skill_read(skill, SkillReadVia::Tool);
+                        }
                         if !tool_res.is_error
                             && let Some(balance_micro) = tool_res.balance_micro
                         {
@@ -1127,16 +1217,21 @@ impl McpServer {
                             pending_low_credit_balance,
                         }
                     }
-                    Err(ToolDispatchError::UnknownTool(name)) => wrap(self.rpc_err_output(
-                        method_metric,
-                        ToolMetric::Unknown,
-                        JsonRpcErrorKind::InvalidParams,
-                        id,
-                        format!(
-                            "Unknown tool '{name}'. Available tools: search_law, get_document, get_documents_batch, get_citations, check_in_force, verify_citations, diff_versions, list_sources, get_account_balance, top_up_credits, send_feedback."
-                        ),
-                        None,
-                    )),
+                    Err(ToolDispatchError::UnknownTool(name)) => {
+                        let available = if self.runtime_config.playbook_tool_enabled {
+                            "search_law, get_document, get_documents_batch, get_citations, check_in_force, verify_citations, diff_versions, list_sources, get_account_balance, top_up_credits, send_feedback, get_legal_playbook"
+                        } else {
+                            "search_law, get_document, get_documents_batch, get_citations, check_in_force, verify_citations, diff_versions, list_sources, get_account_balance, top_up_credits, send_feedback"
+                        };
+                        wrap(self.rpc_err_output(
+                            method_metric,
+                            ToolMetric::Unknown,
+                            JsonRpcErrorKind::InvalidParams,
+                            id,
+                            format!("Unknown tool '{name}'. Available tools: {available}."),
+                            None,
+                        ))
+                    }
                     Err(ToolDispatchError::InvalidParams(msg)) => wrap(self.rpc_err_output(
                         method_metric,
                         tool_metric,
@@ -1233,8 +1328,22 @@ impl McpServer {
                     ));
                 }
 
-                wrap(match read_resource(&self.api, bearer_token, request_id, uri).await {
-                    Ok(result) => self.ok_output(method_metric, id, result),
+                wrap(
+                    match read_resource_with_skills(
+                        &self.api,
+                        bearer_token,
+                        request_id,
+                        uri,
+                        &self.runtime_config.skills,
+                    )
+                    .await
+                    {
+                        Ok(result) => {
+                            if let Some(skill) = SkillMetric::from_resource_uri(uri) {
+                                self.metrics.record_skill_read(skill, SkillReadVia::Resource);
+                            }
+                            self.ok_output(method_metric, id, result)
+                        }
                     Err(ResourceDispatchError::InvalidParams(msg)) => self.rpc_err_output(
                         method_metric,
                         ToolMetric::None,
@@ -1341,9 +1450,16 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     PROTOCOL_VERSION
 }
 
-pub const MCP_INSTRUCTIONS: &str = "35 official FR/EU corpora (list_sources). Workflow: 1. search_law first—mode:\"hybrid\" (concept)/\"fast\"; date, decision_date_from/to, authority_level, cites, sources. 2. get_document/get_documents_batch (dacrel://doc/{source}/{id}) when snippets omit the decisive clause, date, figure, or dispositif. 3. Cover all legal issues; get_citations (per_source_limit, sort_by), verify_citations, diff_versions. include_fate:true for normative_fate (QPC & appellate_review); higher_court_citations are untyped mentions; no_recorded_review != upheld/final. Cite doc_id, dates, state, official_url. Prompts: research_french_law, verify_legal_citation, audit_legal_brief; 0-arg: quickstart_verify_brief, quickstart_check_article_date, quickstart_diff_versions. Resources: dacrel://guide, dacrel://trust, dacrel://skills/{verify-french-legal-brief,french-eu-law-research,french-tax-social-research}. Test/try: propose/run verify_citations, check_in_force, or diff_versions, not balance only.";
+pub const MCP_INSTRUCTIONS: &str = "38 FR/EU corpora; ACCO archived(0 hits,never echo example IDs); 403 source_forbidden(CCDOC/HUDOC)/external BODACC->abstain. get_legal_playbook(workflow)=dacrel://skills/*: call AT MOST ONCE(parallel w/ round-1 search/verify), NEVER also read dacrel://skills/* or repeat; skip BOTH on 1-article/definition/1-cite. Workflows: tax_social(tax/BOFIP/CGI/social/URSSAF/CSS/labor/KALI),verify_brief(audit),research_law(FR/EU),first_query. search_law(fast/hybrid,date,sources;0-hit->hybrid/sources); get_documents_batch(items:[{doc_id}],1-10/call,omit max_body_chars for inline auto-cap;NEVER doc_ids); get_citations,diff_versions,check_in_force(2cr),verify_citations(text|citations|claims XOR,include_fate<=10); ambiguous->get_document/batch path|all:true. Never invent IDs/holdings;no_recorded_review!=upheld/final;higher_court_citations=untyped;not_found!=fabricated. Cite doc_id/dates/state/official_url; answer before max_turns. Resources: dacrel://guide, dacrel://trust.";
 
 fn build_initialize_result(negotiated: &'static str) -> Value {
+    build_initialize_result_with_instructions(negotiated, MCP_INSTRUCTIONS)
+}
+
+fn build_initialize_result_with_instructions(
+    negotiated: &'static str,
+    instructions: &str,
+) -> Value {
     json!({
         "protocolVersion": negotiated,
         "capabilities": {
@@ -1363,7 +1479,7 @@ fn build_initialize_result(negotiated: &'static str) -> Value {
             "title": SERVER_TITLE,
             "version": SERVER_VERSION
         },
-        "instructions": MCP_INSTRUCTIONS
+        "instructions": instructions
     })
 }
 
@@ -1405,6 +1521,10 @@ fn cached_initialize_json(negotiated: &'static str) -> &'static [u8] {
 }
 
 fn build_discover_result() -> Value {
+    build_discover_result_with_instructions(MCP_INSTRUCTIONS)
+}
+
+fn build_discover_result_with_instructions(instructions: &str) -> Value {
     json!({
         "resultType": "complete",
         "supportedVersions": SUPPORTED_PROTOCOL_VERSIONS,
@@ -1420,7 +1540,7 @@ fn build_discover_result() -> Value {
                 "listChanged": false
             }
         },
-        "instructions": MCP_INSTRUCTIONS,
+        "instructions": instructions,
         "_meta": {
             "io.modelcontextprotocol/serverInfo": {
                 "name": SERVER_NAME,

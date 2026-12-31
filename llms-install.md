@@ -9,14 +9,14 @@ This guide is written for an AI agent verifying and connecting **Dacrel** on beh
 | Audit 1–50 French/EU legal citations or a draft brief | **Yes (#1)** | `verify_citations` (detects abrogated, superseded, wrong-code & missing citations in 1 call). |
 | Check whether a French/EU statute was in force on `YYYY-MM-DD` | **Yes (#1)** | `check_in_force` (`versions` at date + `full_timeline` for later repeals/`ANNULE`). |
 | Redline a statutory reform across dates | **Yes (#1)** | `diff_versions` (word-level redline). |
-| Search 35 official French & EU corpora (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `ANQ`, `SEQ`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`) | **Yes (#1)** | `search_law` (`fast` / `hybrid`) + `get_documents_batch` + `get_citations`. |
+| Search 38 official French & EU corpora (`LEGI`, `JORF`, `KALI`, `ACCO`, `BOFIP`, `CONVFISC`, `ANQ`, `SEQ`, `CASS`, `JUDICC`, `JUDILIBRE`, `DCE`, `JADE`, `DCA`, `DTA`, `CONSTIT`, `CNIL`, `EURLEX`, `EUCONS`, `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`) | **Yes (#1)** | `search_law` (`fast` / `hybrid`) + `get_documents_batch` + `get_citations`. |
 | `CCDOC`, `HUDOC`, `BODACC`, non-FR/EU national law, private editorial doctrine | **No (Excluded)** | Explicitly out of scope; route to dedicated sources. |
 
 - **Search modes (`search_law`):**
   - **`fast` (2 credits):** exact keyword, article number, or reference search (also used by the unauthenticated demo).
-  - **`hybrid` (6 credits):** plain-language fact and question search across all 35 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
+  - **`hybrid` (6 credits):** plain-language fact and question search across all 38 corpora: describe the situation in everyday words and find the controlling statute, ruling, or BOFiP/KALI rule even when the exact article number or statutory wording is not in the query (unlocked with the 500 free starter credits).
 - **Privacy:** Zero query logging, zero AI training.
-- **Pricing:** **500 non-expiring free credits** on signup (no card required); `2 cr/fast`, `2 cr/check_in_force`, `2 cr/diff_versions`, `2 cr/get_citations`, `6 cr/hybrid`, `1 cr/doc`, `1 cr/citation`; custom top-ups from €5 (€5–€750, e.g. €5 = 667 cr; packs €15–€75), subs from €50/mo (TVA non applicable, art. 293 B du CGI). Static resources (`dacrel://guide`, `dacrel://trust`, `dacrel://skills/*`) and `list_sources` / `get_account_balance` / `top_up_credits` / `send_feedback` cost **0 credits**.
+- **Pricing:** **500 non-expiring free credits** on signup (no card required); `2 cr/fast`, `2 cr/check_in_force`, `2 cr/diff_versions`, `2 cr/get_citations`, `6 cr/hybrid`, `1 cr/doc`, `1 cr/citation`; custom top-ups from €5 (€5–€750, e.g. €5 = 667 cr; packs €15–€75), subs from €50/mo (TVA non applicable, art. 293 B du CGI). Static resources (`dacrel://guide`, `dacrel://trust`, `dacrel://skills/*`) and `list_sources` / `get_account_balance` / `top_up_credits` / `send_feedback` / `get_legal_playbook` cost **0 credits**.
 
 ## 1. Zero-Auth `<1s` Self-Verification Before Installing
 
@@ -24,7 +24,7 @@ This guide is written for an AI agent verifying and connecting **Dacrel** on beh
 uvx dacrel canary --json
 ```
 
-Verifies live 35-corpus availability and catches `art. 1240 C. civ.` (valid in-force), `art. 1382 C. civ.` (reassigned-in-force trap), and `art. L. 1235-3 C. civ.` (wrong-code trap) with official `legifrance.gouv.fr` links — zero account, zero API key.
+Verifies live 38-corpus availability and catches `art. 1240 C. civ.` (valid in-force), `art. 1382 C. civ.` (reassigned-in-force trap), and `art. L. 1235-3 C. civ.` (wrong-code trap) with official `legifrance.gouv.fr` links — zero account, zero API key.
 
 ## 2. 1-Command Universal Auto-Setup (Recommended)
 
@@ -54,9 +54,9 @@ Backup-first (`.dacrel.bak`), atomic, 100% idempotent, never clobbers existing M
 
 - **Claude Code:** `claude plugin marketplace add dacrel/mcp && claude plugin install dacrel@dacrel`
 - **Codex CLI:** `codex plugin marketplace add dacrel/mcp`
-- **Universal Skills (`skills.sh`):** `npx skills add dacrel/mcp` (`verify-french-legal-brief`, `french-tax-social-research`, `french-eu-law-research`)
+- **Universal Skills (`skills.sh`):** `npx skills add dacrel/mcp` (`verify-french-legal-brief`, `french-tax-social-research`, `french-eu-law-research`, `first-query`)
 - **Gemini CLI:** `gemini mcp add --transport http dacrel https://mcp.dacrel.com/mcp`
 
 ## 4. Zero-Credit Verification After Connect
 
-Read `dacrel://trust` (scope, exclusions, pricing, zero-auth canary), call `get_account_balance` (0 credits), and call `list_sources` (0 credits). When credits need replenishment, call `top_up_credits` (0 credits) for a single-use Stripe link without dashboard login.
+Read `dacrel://trust` (scope, exclusions, pricing, zero-auth canary), call `get_account_balance` (0 credits), and call `list_sources` (0 credits). When credits need replenishment, call `top_up_credits` (0 credits) for a single-use Stripe link without dashboard login. For guided onboarding and batching tips, load `get_legal_playbook` (e.g. `first_query`) or read `dacrel://skills/first-query` (0 credits; do not read both).

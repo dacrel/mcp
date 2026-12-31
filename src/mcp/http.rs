@@ -33,7 +33,7 @@ use crate::mcp::prompts::{cached_prompts_list_result, cached_starter_prompts_met
 use crate::mcp::resources::{
     cached_resource_templates_list_result, cached_resources_list_result,
 };
-use crate::mcp::tools::cached_tools_list_result;
+use crate::mcp::tools::{cached_tools_list_result, cached_tools_list_result_without_playbook};
 use crate::mcp::{
     JSONRPC_PARSE_ERROR, MAX_REQUEST_ID_LEN, McpServer, SERVER_NAME, SERVER_REGISTRY_NAME,
     SERVER_TITLE, SERVER_VERSION, SUPPORTED_PROTOCOL_VERSIONS, jsonrpc_error,
@@ -713,34 +713,42 @@ struct ServerCardCatalog {
     resource_templates: Vec<String>,
 }
 
-fn server_card_catalog() -> &'static ServerCardCatalog {
-    static CATALOG: OnceLock<ServerCardCatalog> = OnceLock::new();
-    CATALOG.get_or_init(|| {
-        let extract_field = |root: &Value, array_key: &str, item_key: &str| -> Vec<String> {
-            root.get(array_key)
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|item| item.get(item_key).and_then(Value::as_str))
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        ServerCardCatalog {
-            tools: extract_field(cached_tools_list_result(), "tools", "name"),
-            prompts: extract_field(cached_prompts_list_result(), "prompts", "name"),
-            resources: extract_field(cached_resources_list_result(), "resources", "uri"),
-            resource_templates: extract_field(
-                cached_resource_templates_list_result(),
-                "resourceTemplates",
-                "uriTemplate",
-            ),
-        }
-    })
+fn build_server_card_catalog(tools_root: &Value) -> ServerCardCatalog {
+    let extract_field = |root: &Value, array_key: &str, item_key: &str| -> Vec<String> {
+        root.get(array_key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get(item_key).and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    ServerCardCatalog {
+        tools: extract_field(tools_root, "tools", "name"),
+        prompts: extract_field(cached_prompts_list_result(), "prompts", "name"),
+        resources: extract_field(cached_resources_list_result(), "resources", "uri"),
+        resource_templates: extract_field(
+            cached_resource_templates_list_result(),
+            "resourceTemplates",
+            "uriTemplate",
+        ),
+    }
 }
 
-const SERVER_CARD_DESCRIPTION: &str = "Official French and EU legal search, citation graph, citation verification, and statutory diff across 35 public open-data corpora with effective-date filtering and zero query logging. / Recherche juridique officielle (droit français & UE) sur 35 corpus open data avec filtrage à date d'effet et zéro journalisation des requêtes.";
+fn server_card_catalog(playbook_tool_enabled: bool) -> &'static ServerCardCatalog {
+    static CATALOG_WITH_PLAYBOOK: OnceLock<ServerCardCatalog> = OnceLock::new();
+    static CATALOG_WITHOUT_PLAYBOOK: OnceLock<ServerCardCatalog> = OnceLock::new();
+    if playbook_tool_enabled {
+        CATALOG_WITH_PLAYBOOK.get_or_init(|| build_server_card_catalog(cached_tools_list_result()))
+    } else {
+        CATALOG_WITHOUT_PLAYBOOK
+            .get_or_init(|| build_server_card_catalog(cached_tools_list_result_without_playbook()))
+    }
+}
+
+const SERVER_CARD_DESCRIPTION: &str = "Official French and EU legal search, citation graph, citation verification, and statutory diff across 38 public open-data corpora with effective-date filtering and zero query logging. / Recherche juridique officielle (droit français & UE) sur 38 corpus open data avec filtrage à date d'effet et zéro journalisation des requêtes.";
 
 const ROBOTS_TXT_BODY: &str = "\
 User-agent: *
@@ -814,7 +822,7 @@ async fn mcp_server_card_handler(
         })
     };
 
-    let catalog = server_card_catalog();
+    let catalog = server_card_catalog(state.server.runtime_config().playbook_tool_enabled);
     let card = json!({
         "serverInfo": {
             "name": SERVER_REGISTRY_NAME,
@@ -2437,18 +2445,18 @@ mod tests {
     }
 
     #[test]
-    fn server_card_description_advertises_35_public_corpora_without_stale_29() {
+    fn server_card_description_advertises_38_public_corpora_without_stale_29_or_35() {
         assert!(
-            SERVER_CARD_DESCRIPTION.contains("35 public open-data corpora"),
-            "English server-card description must advertise 35 public open-data corpora: {SERVER_CARD_DESCRIPTION}"
+            SERVER_CARD_DESCRIPTION.contains("38 public open-data corpora"),
+            "English server-card description must advertise 38 public open-data corpora: {SERVER_CARD_DESCRIPTION}"
         );
         assert!(
-            SERVER_CARD_DESCRIPTION.contains("35 corpus open data"),
-            "French server-card description must advertise 35 corpus open data: {SERVER_CARD_DESCRIPTION}"
+            SERVER_CARD_DESCRIPTION.contains("38 corpus open data"),
+            "French server-card description must advertise 38 corpus open data: {SERVER_CARD_DESCRIPTION}"
         );
         assert!(
-            !SERVER_CARD_DESCRIPTION.contains("29"),
-            "server-card description must not retain stale 29 corpus count: {SERVER_CARD_DESCRIPTION}"
+            !SERVER_CARD_DESCRIPTION.contains("29") && !SERVER_CARD_DESCRIPTION.contains("35"),
+            "server-card description must not retain stale 29/35 corpus count: {SERVER_CARD_DESCRIPTION}"
         );
     }
 

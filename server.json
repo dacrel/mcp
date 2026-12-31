@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.dacrel/legal-search",
   "title": "Dacrel — Légifrance, BOFiP & Droit français/UE (French Law)",
-  "description": "French & EU law (Légifrance/legifrance, BOFiP, 35 sources): verify citations, in-force dates, diffs.",
+  "description": "French & EU law (Légifrance/legifrance, BOFiP, 38 sources): verify citations, in-force dates, diffs.",
   "version": "0.1.2",
   "websiteUrl": "https://dacrel.com/en/docs",
   "repository": {

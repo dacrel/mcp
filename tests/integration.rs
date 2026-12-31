@@ -1706,7 +1706,8 @@ async fn stdio_full_lifecycle_and_all_four_tools() {
             "list_sources",
             "get_account_balance",
             "top_up_credits",
-            "send_feedback"
+            "send_feedback",
+            "get_legal_playbook"
         ]
     );
     for tool in tools {
@@ -2516,7 +2517,7 @@ async fn http_forwarded_host_derivation_and_batch_requests() {
     assert_eq!(arr.len(), 2);
     assert_eq!(arr[0]["id"], "a");
     assert_eq!(arr[1]["id"], "b");
-    assert_eq!(arr[1]["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(arr[1]["result"]["tools"].as_array().unwrap().len(), 12);
 }
 
 #[tokio::test]
@@ -2913,6 +2914,7 @@ async fn resources_list_and_read_guide_and_sources() {
             "dacrel://skills/french-eu-law-research",
             "dacrel://skills/french-tax-social-research",
             "dacrel://skills/verify-french-legal-brief",
+            "dacrel://skills/first-query",
         ]
     );
     assert_eq!(resources[0]["mimeType"], "application/json");
@@ -2921,6 +2923,7 @@ async fn resources_list_and_read_guide_and_sources() {
     assert_eq!(resources[3]["mimeType"], "text/markdown");
     assert_eq!(resources[4]["mimeType"], "text/markdown");
     assert_eq!(resources[5]["mimeType"], "text/markdown");
+    assert_eq!(resources[6]["mimeType"], "text/markdown");
 
     let templates_resp = server
         .handle_payload(
@@ -3007,6 +3010,10 @@ async fn resources_list_and_read_guide_and_sources() {
         (
             "dacrel://skills/verify-french-legal-brief",
             include_str!("../skills/verify-french-legal-brief/SKILL.md"),
+        ),
+        (
+            "dacrel://skills/first-query",
+            include_str!("../skills/first-query/SKILL.md"),
         ),
     ]
     .into_iter()
@@ -6783,35 +6790,35 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
         .response
         .unwrap();
     let instructions = init["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("35 official"));
+    assert!(instructions.contains("38 FR/EU corpora"));
+    assert!(!instructions.contains("35 "));
     assert!(!instructions.contains("37 canonical"));
     assert!(!instructions.contains("29 "));
     assert!(instructions.len() < 1000, "initialize.instructions should stay concise, len={}", instructions.len());
-    assert!(instructions.contains("decision_date_from"));
-    assert!(instructions.contains("authority_level"));
-    assert!(instructions.contains("per_source_limit"));
-    assert!(instructions.contains("include_fate"));
-    assert!(instructions.contains("normative_fate"));
-    assert!(instructions.contains("appellate_review"));
-    assert!(instructions.contains("higher_court_citations"));
-    assert!(instructions.contains("no_recorded_review"));
-    assert!(instructions.contains("verify_citations"));
-    assert!(instructions.contains("diff_versions"));
-    assert!(instructions.contains("dacrel://doc/{source}/{id}"));
-    assert!(instructions.contains("audit_legal_brief"));
-    assert!(instructions.contains("quickstart_verify_brief"));
-    assert!(instructions.contains("quickstart_check_article_date"));
-    assert!(instructions.contains("quickstart_diff_versions"));
-    assert!(instructions.contains("mode:\"hybrid\""));
+    assert!(instructions.contains("ACCO archived"));
+    assert!(instructions.contains("403 source_forbidden(CCDOC/HUDOC)"));
+    assert!(instructions.contains("get_legal_playbook(workflow)=dacrel://skills/*"));
+    assert!(instructions.contains("AT MOST ONCE"));
+    assert!(instructions.contains("NEVER also read dacrel://skills/*"));
+    assert!(instructions.contains("skip BOTH on 1-article/definition/1-cite"));
+    assert!(instructions.contains("tax_social"));
+    assert!(instructions.contains("verify_brief"));
+    assert!(instructions.contains("research_law"));
+    assert!(instructions.contains("first_query"));
+    assert!(instructions.contains("search_law"));
     assert!(instructions.contains("get_documents_batch"));
-    assert!(instructions.contains("when snippets omit the decisive clause"));
-    assert!(instructions.contains("Cover all legal issues"));
-    assert!(instructions.contains("dacrel://skills/"));
-    assert!(instructions.contains("verify-french-legal-brief"));
-    assert!(instructions.contains("french-eu-law-research"));
-    assert!(instructions.contains("french-tax-social-research"));
-    assert!(instructions.contains("check_in_force"));
-    assert!(instructions.contains("not balance only"));
+    assert!(instructions.contains("items:[{doc_id}]"));
+    assert!(instructions.contains("NEVER doc_ids"));
+    assert!(instructions.contains("get_citations"));
+    assert!(instructions.contains("diff_versions"));
+    assert!(instructions.contains("check_in_force(2cr)"));
+    assert!(instructions.contains("verify_citations"));
+    assert!(instructions.contains("include_fate<=10"));
+    assert!(instructions.contains("no_recorded_review!=upheld/final"));
+    assert!(instructions.contains("higher_court_citations=untyped"));
+    assert!(instructions.contains("not_found!=fabricated"));
+    assert!(instructions.contains("dacrel://guide"));
+    assert!(instructions.contains("dacrel://trust"));
     assert!(!instructions.contains("uvx"));
     assert!(!instructions.contains("install"));
 
@@ -7227,7 +7234,7 @@ async fn claude_connectors_tool_titles_annotations_and_protocol_negotiation() {
         );
     }
 
-    // 2. tools/list: all 11 tools must have crisp non-empty unique `title` and exact annotations.
+    // 2. tools/list: all 12 tools must have crisp non-empty unique `title` and exact annotations.
     let list_resp = http
         .post(format!("{mcp_url}/mcp"))
         .header("Authorization", "Bearer dacrel_oat_proto_test")
@@ -7244,7 +7251,7 @@ async fn claude_connectors_tool_titles_annotations_and_protocol_negotiation() {
     assert_eq!(list_resp.status(), StatusCode::OK);
     let list_json: Value = list_resp.json().await.unwrap();
     let tools = list_json["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 11, "expected exactly 11 MCP tools");
+    assert_eq!(tools.len(), 12, "expected exactly 12 MCP tools");
 
     let mut titles = std::collections::HashSet::new();
     for tool in tools {
@@ -7342,10 +7349,11 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
         );
         let desc = card["description"].as_str().unwrap();
         assert!(
-            desc.contains("35 public open-data corpora")
-                && desc.contains("35 corpus open data")
-                && !desc.contains("29"),
-            "server card description must advertise 35 corpora without stale 29: {desc}"
+            desc.contains("38 public open-data corpora")
+                && desc.contains("38 corpus open data")
+                && !desc.contains("29")
+                && !desc.contains("35"),
+            "server card description must advertise 38 corpora without stale 29/35: {desc}"
         );
         assert_eq!(
             card["transport"],
@@ -7384,7 +7392,8 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
                 "list_sources",
                 "get_account_balance",
                 "top_up_credits",
-                "send_feedback"
+                "send_feedback",
+                "get_legal_playbook"
             ])
         );
         assert_eq!(
@@ -7427,6 +7436,7 @@ async fn well_known_mcp_server_card_and_alias_schema_zero_auth_and_no_leak() {
                 "dacrel://skills/french-eu-law-research",
                 "dacrel://skills/french-tax-social-research",
                 "dacrel://skills/verify-french-legal-brief",
+                "dacrel://skills/first-query",
             ])
         );
         assert_eq!(
@@ -7612,22 +7622,24 @@ fn server_json_and_skill_md_conform_to_registry_and_public_safety() {
         desc.chars().count()
     );
     assert!(
-        desc.contains("35") && !desc.contains("29"),
-        "server.json description must advertise 35 corpora (not stale 29): '{desc}'"
+        desc.contains("38") && !desc.contains("35") && !desc.contains("29"),
+        "server.json description must advertise 38 corpora (not stale 29/35): '{desc}'"
     );
 
-    // 2. Verify mcp/SKILL.md covers all 11 tools, 35 official corpora,
+    // 2. Verify mcp/SKILL.md covers all 12 tools, 38 official corpora,
     // precision parameters, open-world appellate caveat, YYYY-MM-DD discipline, 1-click official links, and zero-PII.
     let skill_md =
         std::fs::read_to_string(manifest_dir.join("SKILL.md")).expect("mcp/SKILL.md must exist");
     assert!(skill_md.starts_with("---\n"));
     assert!(
-        !skill_md.contains("29 public") && !skill_md.contains("29 official"),
-        "mcp/SKILL.md must not retain stale 29 corpus count"
+        !skill_md.contains("29 public")
+            && !skill_md.contains("29 official")
+            && !skill_md.contains("35 official"),
+        "mcp/SKILL.md must not retain stale 29/35 corpus count"
     );
     for required in [
-        "35 official open-data corpora",
-        "11 MCP tools",
+        "38 official open-data corpora",
+        "12 MCP tools",
         "ADLC",
         "FICHESTRAVAIL",
         "NATINF",
@@ -7645,6 +7657,7 @@ fn server_json_and_skill_md_conform_to_registry_and_public_safety() {
         "get_account_balance",
         "top_up_credits",
         "send_feedback",
+        "get_legal_playbook",
         "decision_date_from",
         "decision_date_to",
         "authority_level",
@@ -7669,15 +7682,17 @@ fn server_json_and_skill_md_conform_to_registry_and_public_safety() {
         );
     }
 
-    // 3. Verify mcp/README.md docs-sync parity (35 official corpora, all 11 tools, key capabilities, and check command).
+    // 3. Verify mcp/README.md docs-sync parity (38 official corpora, all 12 tools, key capabilities, and check command).
     let readme_md =
         std::fs::read_to_string(manifest_dir.join("README.md")).expect("mcp/README.md must exist");
     assert!(
-        !readme_md.contains("29 publicly") && !readme_md.contains("29 official"),
-        "mcp/README.md must not retain stale 29 corpus count"
+        !readme_md.contains("29 publicly")
+            && !readme_md.contains("29 official")
+            && !readme_md.contains("35 official"),
+        "mcp/README.md must not retain stale 29/35 corpus count"
     );
     for required in [
-        "35 official",
+        "38 official",
         "top_up_credits",
         "€5",
         "dacrel-mcp check",
@@ -7698,6 +7713,7 @@ fn server_json_and_skill_md_conform_to_registry_and_public_safety() {
         "list_sources",
         "get_account_balance",
         "send_feedback",
+        "get_legal_playbook",
         "decision_date_from",
         "decision_date_to",
         "authority_level",
@@ -12764,4 +12780,472 @@ async fn batch_402_outcome_and_401_abort_preserve_low_credit_tracker_and_top_up_
         assert_eq!(resp.headers().get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()), Some("same-origin"));
         assert_eq!(resp.headers().get("pragma").and_then(|v| v.to_str().ok()), Some("no-cache"));
     }
+}
+
+
+async fn spawn_test_http_server(server: McpServer) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr: SocketAddr = listener.local_addr().unwrap();
+    let app = build_router(
+        server,
+        HttpServerConfig {
+            bind: addr,
+            oauth_issuer: None,
+            public_url: None,
+            metrics_token: None,
+            allowed_origins: Vec::new(),
+            max_inflight: DEFAULT_MAX_INFLIGHT,
+            openai_apps_challenge: None,
+        },
+    );
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn get_legal_playbook_tool_resource_parity_validation_and_metrics() {
+    let (api_url, mock_state) = start_mock_api().await;
+    let metrics = Arc::new(dacrel_mcp::metrics::Metrics::new());
+    let client = ApiClient::new_with_metrics(&api_url, Duration::from_secs(10), Arc::clone(&metrics))
+        .unwrap();
+    let server = McpServer::with_metrics(client, Arc::clone(&metrics));
+    let mcp_url = spawn_test_http_server(server).await;
+    let http = reqwest::Client::new();
+
+    // 1. All 8 dacrel_mcp_skill_reads_total series pre-initialized to 0 before any calls.
+    let initial_metrics = http
+        .get(format!("{mcp_url}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let initial_skill_lines: Vec<&str> = initial_metrics
+        .lines()
+        .filter(|l| l.starts_with("dacrel_mcp_skill_reads_total{"))
+        .collect();
+    assert_eq!(initial_skill_lines.len(), 8, "metrics:\n{initial_metrics}");
+    for line in initial_skill_lines {
+        assert!(line.ends_with("} 0"), "expected initial 0: {line}");
+    }
+
+    // 2. tools/list contains 12 tools and get_legal_playbook has read-only annotations + skip guidance.
+    let tools_json: Value = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer playbook_tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = tools_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 12);
+    let pb = tools
+        .iter()
+        .find(|t| t["name"] == "get_legal_playbook")
+        .expect("get_legal_playbook tool present");
+    assert_eq!(pb["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(pb["annotations"]["idempotentHint"], json!(true));
+    assert_eq!(pb["annotations"]["openWorldHint"], json!(false));
+    assert_eq!(pb["annotations"]["destructiveHint"], json!(false));
+    assert_eq!(pb["inputSchema"]["additionalProperties"], json!(false));
+    let pb_desc = pb["description"].as_str().unwrap();
+    assert!(
+        pb_desc.contains("skip on simple 1-article lookups")
+            && pb_desc.contains("Same content as dacrel://skills/* — do not read both."),
+        "expected skip & no-double-read instructions in tool description: {pb_desc}"
+    );
+
+    // 3. All 4 workflows match dacrel://skills/* byte-for-byte with 0 upstream HTTP calls.
+    let cases = [
+        ("verify_brief", "dacrel://skills/verify-french-legal-brief"),
+        ("research_law", "dacrel://skills/french-eu-law-research"),
+        ("tax_social", "dacrel://skills/french-tax-social-research"),
+        ("first_query", "dacrel://skills/first-query"),
+    ];
+    for (idx, (workflow, uri)) in cases.iter().enumerate() {
+        let tool_resp: Value = http
+            .post(format!("{mcp_url}/mcp"))
+            .header("Authorization", "Bearer playbook_tok")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 10 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_legal_playbook",
+                    "arguments": { "workflow": workflow }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tool_resp["result"]["isError"], json!(false), "{tool_resp}");
+        assert!(tool_resp["result"].get("structuredContent").is_none());
+        let tool_text = tool_resp["result"]["content"][0]["text"].as_str().unwrap();
+
+        let res_resp: Value = http
+            .post(format!("{mcp_url}/mcp"))
+            .header("Authorization", "Bearer playbook_tok")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 20 + idx,
+                "method": "resources/read",
+                "params": { "uri": uri }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let res_text = res_resp["result"]["contents"][0]["text"].as_str().unwrap();
+        assert_eq!(tool_text, res_text, "tool vs resource mismatch for {workflow}");
+    }
+    assert!(
+        mock_state.recorded.lock().unwrap().is_empty(),
+        "get_legal_playbook and dacrel://skills/* must make zero upstream HTTP calls"
+    );
+
+    // 4. Reject invalid workflow, missing workflow, and unknown extra fields (without bumping metrics).
+    for (idx, bad_args) in [
+        json!({}),
+        json!(null),
+        json!({ "workflow": "unknown_workflow" }),
+        json!({ "workflow": "verify-french-legal-brief" }),
+        json!({ "workflow": "verify_brief", "extra": true }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err_resp: Value = http
+            .post(format!("{mcp_url}/mcp"))
+            .header("Authorization", "Bearer playbook_tok")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 30 + idx,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_legal_playbook",
+                    "arguments": bad_args
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            err_resp["error"]["code"],
+            json!(-32602),
+            "expected -32602 for bad args {bad_args}: {err_resp}"
+        );
+    }
+
+    // 5. Extra verify_brief via tool and first_query via resource confirm per-series deltas.
+    let _ = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer playbook_tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 40,
+            "method": "tools/call",
+            "params": {
+                "name": "get_legal_playbook",
+                "arguments": { "workflow": "verify_brief" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let _ = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer playbook_tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "resources/read",
+            "params": { "uri": "dacrel://skills/first-query" }
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    let after_metrics = http
+        .get(format!("{mcp_url}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for expected in [
+        "dacrel_mcp_skill_reads_total{skill=\"verify_brief\",via=\"tool\"} 2",
+        "dacrel_mcp_skill_reads_total{skill=\"verify_brief\",via=\"resource\"} 1",
+        "dacrel_mcp_skill_reads_total{skill=\"research_law\",via=\"tool\"} 1",
+        "dacrel_mcp_skill_reads_total{skill=\"research_law\",via=\"resource\"} 1",
+        "dacrel_mcp_skill_reads_total{skill=\"tax_social\",via=\"tool\"} 1",
+        "dacrel_mcp_skill_reads_total{skill=\"tax_social\",via=\"resource\"} 1",
+        "dacrel_mcp_skill_reads_total{skill=\"first_query\",via=\"tool\"} 1",
+        "dacrel_mcp_skill_reads_total{skill=\"first_query\",via=\"resource\"} 2",
+        "dacrel_mcp_jsonrpc_requests_total{method=\"tools/call\",tool=\"get_legal_playbook\",outcome=\"ok\"} 5",
+    ] {
+        assert!(
+            after_metrics.contains(expected),
+            "missing '{expected}' in /metrics:\n{after_metrics}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn runtime_env_overrides_positive_and_fail_closed_subprocess_checks() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let temp_root = std::env::temp_dir().join(format!(
+        "dacrel-mcp-env-opt-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let valid_skills = temp_root.join("skills");
+    for (rel, body) in [
+        ("verify-french-legal-brief/SKILL.md", "# Custom Verify\n"),
+        ("french-eu-law-research/SKILL.md", "# Custom Research\n"),
+        ("french-tax-social-research/SKILL.md", "# Custom Tax\n"),
+        ("first-query/SKILL.md", "# Custom First Query\n"),
+    ] {
+        let path = valid_skills.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, body).unwrap();
+    }
+    let valid_inst = temp_root.join("instructions.txt");
+    std::fs::write(&valid_inst, "Custom instructions for test.\n").unwrap();
+
+    // Missing skill dir (lacks first-query/SKILL.md) and oversized instructions (>=1000 chars)
+    let incomplete_skills = temp_root.join("incomplete_skills");
+    let partial_path = incomplete_skills.join("verify-french-legal-brief/SKILL.md");
+    std::fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
+    std::fs::write(&partial_path, "# Only one\n").unwrap();
+
+    let empty_inst = temp_root.join("empty_instructions.txt");
+    std::fs::write(&empty_inst, "   \n").unwrap();
+    let long_inst = temp_root.join("long_instructions.txt");
+    std::fs::write(&long_inst, "x".repeat(1000)).unwrap();
+
+    // 1. Positive RuntimeConfig + HTTP server with disabled playbook tool + custom skills + custom instructions.
+    let (api_url, _mock_state) = start_mock_api().await;
+    let runtime_cfg = Arc::new(
+        dacrel_mcp::mcp::RuntimeConfig::from_env_iter(vec![
+            (
+                std::ffi::OsString::from("DACREL_MCP_SKILLS_DIR"),
+                valid_skills.clone().into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("DACREL_MCP_INSTRUCTIONS_FILE"),
+                valid_inst.clone().into_os_string(),
+            ),
+            (
+                std::ffi::OsString::from("DACREL_MCP_DISABLE_PLAYBOOK_TOOL"),
+                std::ffi::OsString::from("1"),
+            ),
+        ])
+        .unwrap(),
+    );
+    let client = ApiClient::new(&api_url, Duration::from_secs(10)).unwrap();
+    let server = McpServer::new(client).with_runtime_config(runtime_cfg);
+    let mcp_url = spawn_test_http_server(server).await;
+    let http = reqwest::Client::new();
+
+    let init_json: Value = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_json["result"]["instructions"], "Custom instructions for test.");
+
+    let tools_json: Value = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer tok")
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tools_json["result"]["tools"].as_array().unwrap().len(), 11);
+
+    let card_json: Value = http
+        .get(format!("{mcp_url}/.well-known/mcp/server-card.json"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(card_json["tools"].as_array().unwrap().len(), 11);
+    assert!(!card_json["tools"].as_array().unwrap().iter().any(|t| t == "get_legal_playbook"));
+
+    let disabled_call: Value = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_legal_playbook", "arguments": { "workflow": "verify_brief" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(disabled_call["error"]["code"], json!(-32602));
+    assert!(
+        disabled_call["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Unknown tool 'get_legal_playbook'")
+    );
+
+    let custom_res: Value = http
+        .post(format!("{mcp_url}/mcp"))
+        .header("Authorization", "Bearer tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "dacrel://skills/verify-french-legal-brief" }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(custom_res["result"]["contents"][0]["text"], "# Custom Verify\n");
+
+    let metrics_text = http
+        .get(format!("{mcp_url}/metrics"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(metrics_text.contains("dacrel_mcp_skill_reads_total{skill=\"verify_brief\",via=\"tool\"} 0"));
+    assert!(metrics_text.contains("dacrel_mcp_skill_reads_total{skill=\"verify_brief\",via=\"resource\"} 1"));
+
+    // 2. Fail-closed binary startup checks for all 3 env overrides (empty/missing/invalid/>=1000 chars).
+    let bin = env!("CARGO_BIN_EXE_dacrel-mcp");
+    let negative_envs: Vec<(&str, &str)> = vec![
+        ("DACREL_MCP_SKILLS_DIR", ""),
+        ("DACREL_MCP_SKILLS_DIR", incomplete_skills.to_str().unwrap()),
+        ("DACREL_MCP_SKILLS_DIR", "/tmp/definitely-missing-dacrel-skills-xyz"),
+        ("DACREL_MCP_INSTRUCTIONS_FILE", ""),
+        ("DACREL_MCP_INSTRUCTIONS_FILE", empty_inst.to_str().unwrap()),
+        ("DACREL_MCP_INSTRUCTIONS_FILE", long_inst.to_str().unwrap()),
+        ("DACREL_MCP_INSTRUCTIONS_FILE", "/tmp/definitely-missing-dacrel-inst-xyz"),
+        ("DACREL_MCP_DISABLE_PLAYBOOK_TOOL", ""),
+        ("DACREL_MCP_DISABLE_PLAYBOOK_TOOL", "true"),
+        ("DACREL_MCP_DISABLE_PLAYBOOK_TOOL", "2"),
+    ];
+    for (k, v) in negative_envs {
+        let out = tokio::process::Command::new(bin)
+            .args(["--api-url", &api_url, "check"])
+            .env_remove("DACREL_MCP_SKILLS_DIR")
+            .env_remove("DACREL_MCP_INSTRUCTIONS_FILE")
+            .env_remove("DACREL_MCP_DISABLE_PLAYBOOK_TOOL")
+            .env(k, v)
+            .output()
+            .await
+            .expect("spawn dacrel-mcp negative env test");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for {k}={v:?}, stdout={}, stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(k), "stderr missing {k}: {stderr}");
+    }
+
+    // 3. Valid subprocess startup with all 3 env vars enabled (disable="0") over stdio.
+    let mut child = tokio::process::Command::new(bin)
+        .args(["--api-url", &api_url, "stdio"])
+        .env("DACREL_MCP_SKILLS_DIR", &valid_skills)
+        .env("DACREL_MCP_INSTRUCTIONS_FILE", &valid_inst)
+        .env("DACREL_MCP_DISABLE_PLAYBOOK_TOOL", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn dacrel-mcp positive env stdio");
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    async fn send_child(
+        writer: &mut tokio::process::ChildStdin,
+        reader: &mut BufReader<tokio::process::ChildStdout>,
+        msg: Value,
+    ) -> Value {
+        let mut line = serde_json::to_string(&msg).unwrap();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        let mut resp_line = String::new();
+        let n = reader.read_line(&mut resp_line).await.unwrap();
+        assert!(n > 0, "expected JSON-RPC response line from child");
+        serde_json::from_str(&resp_line).unwrap()
+    }
+    let init_stdio = send_child(
+        &mut stdin,
+        &mut reader,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(init_stdio["result"]["instructions"], "Custom instructions for test.");
+    let list_stdio = send_child(
+        &mut stdin,
+        &mut reader,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(list_stdio["result"]["tools"].as_array().unwrap().len(), 12);
+    let pb_stdio = send_child(
+        &mut stdin,
+        &mut reader,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "get_legal_playbook", "arguments": { "workflow": "first_query" } }
+        }),
+    )
+    .await;
+    assert_eq!(pb_stdio["result"]["content"][0]["text"], "# Custom First Query\n");
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert!(status.success(), "positive stdio child exited with {status}");
+
+    let _ = std::fs::remove_dir_all(&temp_root);
 }

@@ -365,7 +365,7 @@ Question: {question}\n\
 Follow this step-by-step workflow:\n\
 1. **Locate primary authorities across angles (`search_law`)**:\n\
    - Batch/parallelize initial `search_law` queries across distinct legal angles (statutory regime, controlling case law, administrative/tax/competition/financial/EU doctrine) in a single first round rather than probing one query at a time.\n\
-   - Use `mode: \"hybrid\"` for conceptual legal questions and `mode: \"fast\"` for exact article lookups. Filter with `sources` across the 35 public open-data corpora (e.g. `[\"LEGI\", \"CASS\", \"JUDICC\", \"DCE\", \"JADE\", \"CONSTIT\", \"EURLEX\"]`, or specialized sources such as `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`) when appropriate; consult `list_sources` or `dacrel://sources` if unsure of dataset codes.\n\
+   - Use `mode: \"hybrid\"` for conceptual legal questions and `mode: \"fast\"` for exact article lookups. Filter with `sources` across the 38 public open-data corpora (e.g. `[\"LEGI\", \"CASS\", \"JUDICC\", \"DCE\", \"JADE\", \"CONSTIT\", \"EURLEX\"]`, or specialized sources such as `ADLC`, `FICHESTRAVAIL`, `NATINF`, `JUFI`, `CEAVIS`, `CONVFISC`) when appropriate; consult `list_sources` or `dacrel://sources` if unsure of dataset codes.\n\
    - Narrow case-law noise with `decision_date_from` / `decision_date_to` (`YYYY-MM-DD`), `authority_level` (`\"all\"`, `\"published\"`, or `\"landmark\"` for plenary/Bulletin/Lebon/CONSTIT rulings), and `cites` (restricting hits to decisions citing a specific canonical `doc_id` or natural citation like `\"art. 1240 C. civ.\"`).\n\
    - Inspect the default snippets, optional governing visas (pass `include_visas: true` on court hits), and hydrated `authority` badges (jurisdiction level, formation, publication tier, solution) before hydrating full bodies.\n\
 2. **Expand the citation graph early (`get_citations`)**:\n\
@@ -707,7 +707,7 @@ mod tests {
         .unwrap();
         let research_text = research["messages"][0]["content"]["text"].as_str().unwrap();
         for required in [
-            "35 public open-data corpora",
+            "38 public open-data corpora",
             "ADLC",
             "FICHESTRAVAIL",
             "NATINF",

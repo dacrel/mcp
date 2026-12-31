@@ -11,7 +11,8 @@ use crate::api_client::{
     TopupLinkRequest, VerifyRequest, micro_as_credits, sanitize_balance_credits,
     sanitize_rfc3339_utc,
 };
-use crate::metrics::ToolMetric;
+use crate::mcp::resources::SkillCatalog;
+use crate::metrics::{SkillMetric, ToolMetric};
 
 const MAX_QUERY_CHARS: usize = 4096;
 const MAX_CITATION_CHARS: usize = 512;
@@ -37,8 +38,7 @@ const MAX_BODY_MAX_CHARS: usize = 100_000;
 fn default_batch_body_max_chars(item_count: usize) -> usize {
     let n = item_count.max(1);
     (DEFAULT_BATCH_TOTAL_CHARS / n)
-        .max(MIN_BATCH_PER_ITEM_DEFAULT_CHARS)
-        .min(DEFAULT_BODY_MAX_CHARS)
+        .clamp(MIN_BATCH_PER_ITEM_DEFAULT_CHARS, DEFAULT_BODY_MAX_CHARS)
 }
 /// Maximum pre-allocated initial capacity for formatted tool output strings (256 KiB),
 /// preventing OOM amplification when an upstream payload contains many tiny JSON entries.
@@ -114,7 +114,7 @@ pub enum ToolDispatchError {
 
 pub fn cached_tools_list_result() -> &'static Value {
     static TOOLS_LIST_RESULT: OnceLock<Value> = OnceLock::new();
-    TOOLS_LIST_RESULT.get_or_init(|| json!({ "tools": list_tool_definitions() }))
+    TOOLS_LIST_RESULT.get_or_init(|| json!({ "tools": list_tool_definitions_with_options(true) }))
 }
 
 pub fn cached_tools_list_json() -> &'static [u8] {
@@ -126,12 +126,31 @@ pub fn cached_tools_list_json() -> &'static [u8] {
     })
 }
 
+pub fn cached_tools_list_result_without_playbook() -> &'static Value {
+    static TOOLS_LIST_RESULT_NO_PLAYBOOK: OnceLock<Value> = OnceLock::new();
+    TOOLS_LIST_RESULT_NO_PLAYBOOK
+        .get_or_init(|| json!({ "tools": list_tool_definitions_with_options(false) }))
+}
+
+pub fn cached_tools_list_json_without_playbook() -> &'static [u8] {
+    static TOOLS_LIST_JSON_NO_PLAYBOOK: OnceLock<Box<[u8]>> = OnceLock::new();
+    TOOLS_LIST_JSON_NO_PLAYBOOK.get_or_init(|| {
+        serde_json::to_vec(cached_tools_list_result_without_playbook())
+            .expect("tools/list (without playbook) result must serialize to JSON")
+            .into_boxed_slice()
+    })
+}
+
 pub fn list_tool_definitions() -> Vec<Value> {
+    list_tool_definitions_with_options(true)
+}
+
+pub fn list_tool_definitions_with_options(include_playbook_tool: bool) -> Vec<Value> {
     let mut defs = vec![
         json!({
             "name": "search_law",
             "title": "Search French & EU Law",
-            "description": "Search 35 French & EU corpora: Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU. Returns titles, state, and snippets; hydrate decisive doc_ids via get_documents_batch before citing.",
+            "description": "Search 38 French & EU corpora: Légifrance (LEGI: Code civil, Code du travail, Code de commerce, CGI), JORF, BOFiP, Cour de cassation (CASS), Conseil d'État (DCE/JADE), Conseil constitutionnel (QPC), KALI, CNIL, ADLC, EUR-Lex / CJEU. Returns titles, state, and snippets; hydrate decisive doc_ids via get_documents_batch before citing.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -531,7 +550,7 @@ pub fn list_tool_definitions() -> Vec<Value> {
                     "include_fate": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Include normative_fate (QPC & verified appellate review)."
+                        "description": "Include normative_fate (QPC & verified appellate review; caps at first 10 unique resolved cites — split >10 into <=10 calls)."
                     }
                 }
             },
@@ -686,6 +705,31 @@ pub fn list_tool_definitions() -> Vec<Value> {
             }
         }),
     ];
+    if include_playbook_tool {
+        defs.push(json!({
+            "name": "get_legal_playbook",
+            "title": "Get Legal Playbook",
+            "description": "Load a 0-credit workflow playbook before multi-step audits/research/onboarding; skip on simple 1-article lookups or direct definitions. Same content as dacrel://skills/* — do not read both.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["workflow"],
+                "properties": {
+                    "workflow": {
+                        "type": "string",
+                        "enum": ["verify_brief", "research_law", "tax_social", "first_query"],
+                        "description": "Workflow playbook ID."
+                    }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            }
+        }));
+    }
     // Clients and directories that read the older `annotations.title`
     // (MCP 2025-03-26), such as the Claude Connectors review, get the same
     // title as the top-level `title`, which stays the single source.
@@ -811,6 +855,12 @@ struct SendFeedbackArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GetLegalPlaybookArgs {
+    workflow: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EmptyArgs {}
 
 pub async fn execute_tool(
@@ -820,6 +870,28 @@ pub async fn execute_tool(
     name: &str,
     arguments: Value,
 ) -> Result<ToolExecutionResult, ToolDispatchError> {
+    execute_tool_with_context(
+        client,
+        bearer_token,
+        request_id,
+        name,
+        arguments,
+        &SkillCatalog::Embedded,
+        true,
+    )
+    .await
+    .map(|(res, _)| res)
+}
+
+pub async fn execute_tool_with_context(
+    client: &ApiClient,
+    bearer_token: Option<&str>,
+    request_id: Option<&str>,
+    name: &str,
+    arguments: Value,
+    skills: &SkillCatalog,
+    playbook_tool_enabled: bool,
+) -> Result<(ToolExecutionResult, Option<SkillMetric>), ToolDispatchError> {
     let tool_label = ToolMetric::from_tool_name(name).as_str();
     let span = tracing::info_span!(
         "mcp.tool",
@@ -845,32 +917,56 @@ pub async fn execute_tool(
             }
         };
 
-        let result = match name {
-            "search_law" => handle_search_law(client, bearer_token, request_id, args).await,
-            "get_document" => handle_get_document(client, bearer_token, request_id, args).await,
-            "get_documents_batch" => {
-                handle_get_documents_batch(client, bearer_token, request_id, args).await
-            }
-            "get_citations" => handle_get_citations(client, bearer_token, request_id, args).await,
-            "check_in_force" => handle_check_in_force(client, bearer_token, request_id, args).await,
-            "verify_citations" => {
-                handle_verify_citations(client, bearer_token, request_id, args).await
-            }
-            "diff_versions" => handle_diff_versions(client, bearer_token, request_id, args).await,
-            "list_sources" => handle_list_sources(client, bearer_token, request_id, args).await,
-            "get_account_balance" => {
-                handle_get_account_balance(client, bearer_token, request_id, args).await
-            }
-            "top_up_credits" => {
-                handle_top_up_credits(client, bearer_token, request_id, args).await
-            }
-            "send_feedback" => handle_send_feedback(client, bearer_token, request_id, args).await,
-            other => Err(ToolDispatchError::UnknownTool(other.to_string())),
-        };
+        let result: Result<(ToolExecutionResult, Option<SkillMetric>), ToolDispatchError> =
+            match name {
+                "search_law" => handle_search_law(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "get_document" => handle_get_document(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "get_documents_batch" => {
+                    handle_get_documents_batch(client, bearer_token, request_id, args)
+                        .await
+                        .map(|r| (r, None))
+                }
+                "get_citations" => handle_get_citations(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "check_in_force" => handle_check_in_force(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "verify_citations" => {
+                    handle_verify_citations(client, bearer_token, request_id, args)
+                        .await
+                        .map(|r| (r, None))
+                }
+                "diff_versions" => handle_diff_versions(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "list_sources" => handle_list_sources(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "get_account_balance" => {
+                    handle_get_account_balance(client, bearer_token, request_id, args)
+                        .await
+                        .map(|r| (r, None))
+                }
+                "top_up_credits" => handle_top_up_credits(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "send_feedback" => handle_send_feedback(client, bearer_token, request_id, args)
+                    .await
+                    .map(|r| (r, None)),
+                "get_legal_playbook" if playbook_tool_enabled => {
+                    handle_get_legal_playbook(args, skills).map(|(r, skill)| (r, Some(skill)))
+                }
+                other => Err(ToolDispatchError::UnknownTool(other.to_string())),
+            };
 
         let current = tracing::Span::current();
         match &result {
-            Ok(res) => {
+            Ok((res, _)) => {
                 current.record("mcp.tool.is_error", res.is_error);
                 current.record(
                     "mcp.tool.outcome",
@@ -897,6 +993,23 @@ pub async fn execute_tool(
     }
     .instrument(span)
     .await
+}
+
+fn handle_get_legal_playbook(
+    raw_args: Value,
+    skills: &SkillCatalog,
+) -> Result<(ToolExecutionResult, SkillMetric), ToolDispatchError> {
+    let args: GetLegalPlaybookArgs = serde_json::from_value(raw_args).map_err(|e| {
+        ToolDispatchError::InvalidParams(format!("Invalid get_legal_playbook arguments: {e}"))
+    })?;
+    let skill = SkillMetric::from_workflow(&args.workflow).ok_or_else(|| {
+        ToolDispatchError::InvalidParams(format!(
+            "Invalid get_legal_playbook 'workflow' value '{}': expected one of verify_brief, research_law, tax_social, first_query.",
+            args.workflow
+        ))
+    })?;
+    let markdown = skills.get(skill).to_string();
+    Ok((tool_ok_text(markdown), skill))
 }
 
 async fn handle_search_law(
@@ -4290,13 +4403,21 @@ fn format_verify_response(value: &Value, meta: &ResponseMetadata) -> String {
                 write_summary_metric(&mut out, key, n);
             }
         }
-        if let Some(n) = sum.get("fate_skipped_cap").and_then(Value::as_u64)
-            && n > 0
-        {
-            write_summary_metric(&mut out, "fate_skipped_cap", n);
+        let fate_skipped_cap = sum
+            .get("fate_skipped_cap")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if fate_skipped_cap > 0 {
+            write_summary_metric(&mut out, "fate_skipped_cap", fate_skipped_cap);
         }
         if wrote {
             out.push('\n');
+        }
+        if fate_skipped_cap > 0 {
+            let _ = writeln!(
+                out,
+                "ACTION REQUIRED: {fate_skipped_cap} resolved citation(s) skipped appellate/QPC fate due to the 10-citation per-call cap; re-run those remaining citations with include_fate=true in batches of <=10."
+            );
         }
     }
     let unread: Vec<&str> = value
@@ -5011,9 +5132,9 @@ mod tests {
     }
 
     #[test]
-    fn tool_schemas_keep_eleven_tools_and_expose_filters_and_include_fate() {
+    fn tool_schemas_keep_twelve_tools_and_expose_filters_and_include_fate() {
         let defs = list_tool_definitions();
-        assert_eq!(defs.len(), 11, "MCP tool surface MUST stay at exactly 11 tools");
+        assert_eq!(defs.len(), 12, "MCP tool surface MUST have 12 tools with playbook enabled");
         let names: Vec<&str> = defs
             .iter()
             .map(|d| d["name"].as_str().expect("tool name"))
@@ -5032,7 +5153,14 @@ mod tests {
                 "get_account_balance",
                 "top_up_credits",
                 "send_feedback",
+                "get_legal_playbook",
             ]
+        );
+        let defs_disabled = list_tool_definitions_with_options(false);
+        assert_eq!(defs_disabled.len(), 11, "disabled playbook mode MUST expose 11 tools");
+        assert!(
+            !defs_disabled.iter().any(|d| d["name"] == "get_legal_playbook"),
+            "disabled playbook mode must omit get_legal_playbook"
         );
 
         let by_name = |n: &str| {
@@ -6271,6 +6399,12 @@ mod tests {
             ),
             "unexpected summary: {text}"
         );
+        assert!(
+            text.contains(
+                "ACTION REQUIRED: 1 resolved citation(s) skipped appellate/QPC fate due to the 10-citation per-call cap; re-run those remaining citations with include_fate=true in batches of <=10."
+            ),
+            "missing fate_skipped_cap action warning: {text}"
+        );
         assert!(text.contains("adverse_fate: true"));
         assert!(
             text.contains("Normative Fate: status=unconstitutional | CONSTIT: 1 | supreme: 4"),
@@ -6312,6 +6446,10 @@ mod tests {
         assert!(
             !mixed_text.contains("fate_skipped_cap"),
             "zero fate_skipped_cap should not clutter summary: {mixed_text}"
+        );
+        assert!(
+            !mixed_text.contains("ACTION REQUIRED:"),
+            "zero fate_skipped_cap must not emit action warning: {mixed_text}"
         );
     }
 
@@ -6733,12 +6871,19 @@ mod tests {
 
     #[test]
     fn mcp_payload_and_schema_optimizations_enforced() {
-        // (a) tools/list wire byte size decreased materially from 22,501 B baseline (< 14,000 B)
+        // (a) tools/list wire byte size stays slim for 12 tools (< 15,000 B, down from 22,501 B for 10 tools)
+        //     and keeps 11-tool (disabled-playbook) mode < 14,000 B.
         let tools_json = cached_tools_list_json();
         assert!(
-            tools_json.len() < 14_000,
-            "tools/list wire payload should stay slim (< 14,000 B, down from 22,501 B), got {} B",
+            tools_json.len() < 15_000,
+            "tools/list wire payload for 12 tools should stay slim (< 15,000 B, down from 22,501 B for 10 tools), got {} B",
             tools_json.len()
+        );
+        let tools_disabled_json = cached_tools_list_json_without_playbook();
+        assert!(
+            tools_disabled_json.len() < 14_000,
+            "tools/list wire payload without playbook (11 tools) should stay < 14,000 B, got {} B",
+            tools_disabled_json.len()
         );
 
         // (b) search_law deduplicates repeated per-hit attribution into one footer

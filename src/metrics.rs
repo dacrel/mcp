@@ -101,11 +101,12 @@ pub enum ToolMetric {
     GetAccountBalance = 9,
     SendFeedback = 10,
     TopUpCredits = 11,
-    Unknown = 12,
+    GetLegalPlaybook = 12,
+    Unknown = 13,
 }
 
 impl ToolMetric {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::None,
         Self::SearchLaw,
         Self::GetDocument,
@@ -118,6 +119,7 @@ impl ToolMetric {
         Self::GetAccountBalance,
         Self::SendFeedback,
         Self::TopUpCredits,
+        Self::GetLegalPlaybook,
         Self::Unknown,
     ];
 
@@ -134,6 +136,7 @@ impl ToolMetric {
             "get_account_balance" => Self::GetAccountBalance,
             "top_up_credits" => Self::TopUpCredits,
             "send_feedback" => Self::SendFeedback,
+            "get_legal_playbook" => Self::GetLegalPlaybook,
             _ => Self::Unknown,
         }
     }
@@ -152,7 +155,92 @@ impl ToolMetric {
             Self::GetAccountBalance => "get_account_balance",
             Self::TopUpCredits => "top_up_credits",
             Self::SendFeedback => "send_feedback",
+            Self::GetLegalPlaybook => "get_legal_playbook",
             Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Closed-cardinality canonical skill/playbook identifiers shared across
+/// `get_legal_playbook`, `dacrel://skills/*`, `DACREL_MCP_SKILLS_DIR`, and Prometheus metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillMetric {
+    VerifyBrief = 0,
+    ResearchLaw = 1,
+    TaxSocial = 2,
+    FirstQuery = 3,
+}
+
+impl SkillMetric {
+    pub const ALL: [Self; 4] = [
+        Self::VerifyBrief,
+        Self::ResearchLaw,
+        Self::TaxSocial,
+        Self::FirstQuery,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::VerifyBrief => "verify_brief",
+            Self::ResearchLaw => "research_law",
+            Self::TaxSocial => "tax_social",
+            Self::FirstQuery => "first_query",
+        }
+    }
+
+    pub fn from_workflow(raw: &str) -> Option<Self> {
+        match raw {
+            "verify_brief" => Some(Self::VerifyBrief),
+            "research_law" => Some(Self::ResearchLaw),
+            "tax_social" => Some(Self::TaxSocial),
+            "first_query" => Some(Self::FirstQuery),
+            _ => None,
+        }
+    }
+
+    pub fn resource_uri(self) -> &'static str {
+        match self {
+            Self::VerifyBrief => "dacrel://skills/verify-french-legal-brief",
+            Self::ResearchLaw => "dacrel://skills/french-eu-law-research",
+            Self::TaxSocial => "dacrel://skills/french-tax-social-research",
+            Self::FirstQuery => "dacrel://skills/first-query",
+        }
+    }
+
+    pub fn from_resource_uri(uri: &str) -> Option<Self> {
+        match uri {
+            "dacrel://skills/verify-french-legal-brief" => Some(Self::VerifyBrief),
+            "dacrel://skills/french-eu-law-research" => Some(Self::ResearchLaw),
+            "dacrel://skills/french-tax-social-research" => Some(Self::TaxSocial),
+            "dacrel://skills/first-query" => Some(Self::FirstQuery),
+            _ => None,
+        }
+    }
+
+    pub fn relative_path(self) -> &'static str {
+        match self {
+            Self::VerifyBrief => "verify-french-legal-brief/SKILL.md",
+            Self::ResearchLaw => "french-eu-law-research/SKILL.md",
+            Self::TaxSocial => "french-tax-social-research/SKILL.md",
+            Self::FirstQuery => "first-query/SKILL.md",
+        }
+    }
+}
+
+/// Closed-cardinality access path label for `dacrel_mcp_skill_reads_total`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillReadVia {
+    Tool = 0,
+    Resource = 1,
+}
+
+impl SkillReadVia {
+    pub const ALL: [Self; 2] = [Self::Tool, Self::Resource];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tool => "tool",
+            Self::Resource => "resource",
         }
     }
 }
@@ -528,11 +616,14 @@ const NUM_RPC_OUTCOMES: usize = JsonRpcOutcome::ALL.len();
 const NUM_RPC_ERR_KINDS: usize = JsonRpcErrorKind::ALL.len();
 const NUM_UPSTREAM_ENDPOINTS: usize = UpstreamEndpoint::ALL.len();
 const NUM_UPSTREAM_STATUSES: usize = UPSTREAM_STATUS_LABELS.len();
+const NUM_SKILLS: usize = SkillMetric::ALL.len();
+const NUM_SKILL_VIAS: usize = SkillReadVia::ALL.len();
 
 const JSONRPC_REQ_LEN: usize = NUM_RPC_METHODS * NUM_TOOLS * NUM_RPC_OUTCOMES;
 const JSONRPC_ERR_LEN: usize = NUM_RPC_METHODS * NUM_TOOLS * NUM_RPC_ERR_KINDS;
 const PROMPT_REQ_LEN: usize = NUM_PROMPTS * NUM_RPC_OUTCOMES;
 const UPSTREAM_REQ_LEN: usize = NUM_UPSTREAM_ENDPOINTS * NUM_UPSTREAM_STATUSES;
+const SKILL_READS_LEN: usize = NUM_SKILLS * NUM_SKILL_VIAS;
 
 struct LatencyHistogram {
     buckets: [AtomicU64; NUM_HISTOGRAM_SLOTS],
@@ -586,6 +677,7 @@ pub struct Metrics {
     auth_401: [AtomicU64; Auth401Reason::ALL.len()],
     shed_total: [AtomicU64; ShedReason::ALL.len()],
     client_initializes: [AtomicU64; McpClientKind::ALL.len()],
+    skill_reads: [AtomicU64; SKILL_READS_LEN],
     inflight_requests: AtomicU64,
     start_instant: Instant,
     start_time_unix_secs: f64,
@@ -654,6 +746,7 @@ impl Metrics {
             auth_401: std::array::from_fn(|_| AtomicU64::new(0)),
             shed_total: std::array::from_fn(|_| AtomicU64::new(0)),
             client_initializes: std::array::from_fn(|_| AtomicU64::new(0)),
+            skill_reads: std::array::from_fn(|_| AtomicU64::new(0)),
             inflight_requests: AtomicU64::new(0),
             start_instant: Instant::now(),
             start_time_unix_secs,
@@ -738,6 +831,15 @@ impl Metrics {
 
     pub fn record_client_initialize(&self, client: McpClientKind) {
         self.client_initializes[client as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn skill_read_idx(skill: SkillMetric, via: SkillReadVia) -> usize {
+        (skill as usize) * NUM_SKILL_VIAS + (via as usize)
+    }
+
+    pub fn record_skill_read(&self, skill: SkillMetric, via: SkillReadVia) {
+        let idx = Self::skill_read_idx(skill, via);
+        self.skill_reads[idx].fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn inc_inflight(&self) {
@@ -905,6 +1007,22 @@ impl Metrics {
                     out,
                     "dacrel_mcp_client_initializes_total{{client=\"{}\"}} {}",
                     client.as_str(),
+                    count
+                );
+            }
+        }
+
+        out.push_str("# HELP dacrel_mcp_skill_reads_total Total playbook/skill reads by canonical skill and access path.\n");
+        out.push_str("# TYPE dacrel_mcp_skill_reads_total counter\n");
+        for skill in SkillMetric::ALL {
+            for via in SkillReadVia::ALL {
+                let count =
+                    self.skill_reads[Self::skill_read_idx(skill, via)].load(Ordering::Relaxed);
+                let _ = writeln!(
+                    out,
+                    "dacrel_mcp_skill_reads_total{{skill=\"{}\",via=\"{}\"}} {}",
+                    skill.as_str(),
+                    via.as_str(),
                     count
                 );
             }
@@ -1158,6 +1276,7 @@ mod tests {
         assert_eq!(UpstreamEndpoint::TopupLink.as_str(), "topup_link");
         for (raw, expected) in [
             ("top_up_credits", ToolMetric::TopUpCredits),
+            ("get_legal_playbook", ToolMetric::GetLegalPlaybook),
             ("nonexistent_tool", ToolMetric::Unknown),
         ] {
             assert_eq!(ToolMetric::from_tool_name(raw), expected);
@@ -1184,5 +1303,61 @@ mod tests {
         assert!(text.contains(
             "dacrel_mcp_upstream_requests_total{endpoint=\"topup_link\",status=\"200\"} 1"
         ));
+    }
+
+    #[test]
+    fn skill_reads_preinitializes_all_eight_series_and_increments_exact_labels() {
+        for (idx, skill) in SkillMetric::ALL.iter().enumerate() {
+            assert_eq!(*skill as usize, idx, "SkillMetric::ALL order mismatch");
+        }
+        for (idx, via) in SkillReadVia::ALL.iter().enumerate() {
+            assert_eq!(*via as usize, idx, "SkillReadVia::ALL order mismatch");
+        }
+        assert_eq!(SKILL_READS_LEN, 8);
+
+        let metrics = Metrics::new();
+        let initial = metrics.render_prometheus();
+        let initial_lines: Vec<&str> = initial
+            .lines()
+            .filter(|l| l.starts_with("dacrel_mcp_skill_reads_total{"))
+            .collect();
+        assert_eq!(initial_lines.len(), 8, "must pre-initialize exactly 8 series");
+        for line in initial_lines {
+            assert!(line.ends_with("} 0"), "expected zero initial value: {line}");
+        }
+
+        metrics.record_skill_read(SkillMetric::VerifyBrief, SkillReadVia::Tool);
+        metrics.record_skill_read(SkillMetric::VerifyBrief, SkillReadVia::Tool);
+        metrics.record_skill_read(SkillMetric::ResearchLaw, SkillReadVia::Resource);
+        metrics.record_skill_read(SkillMetric::TaxSocial, SkillReadVia::Tool);
+        metrics.record_skill_read(SkillMetric::FirstQuery, SkillReadVia::Resource);
+
+        let after = metrics.render_prometheus();
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"verify_brief\",via=\"tool\"} 2"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"verify_brief\",via=\"resource\"} 0"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"research_law\",via=\"tool\"} 0"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"research_law\",via=\"resource\"} 1"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"tax_social\",via=\"tool\"} 1"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"tax_social\",via=\"resource\"} 0"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"first_query\",via=\"tool\"} 0"));
+        assert!(after.contains("dacrel_mcp_skill_reads_total{skill=\"first_query\",via=\"resource\"} 1"));
+
+        assert_eq!(
+            SkillMetric::from_resource_uri("dacrel://skills/verify-french-legal-brief"),
+            Some(SkillMetric::VerifyBrief)
+        );
+        assert_eq!(
+            SkillMetric::from_resource_uri("dacrel://skills/french-eu-law-research"),
+            Some(SkillMetric::ResearchLaw)
+        );
+        assert_eq!(
+            SkillMetric::from_resource_uri("dacrel://skills/french-tax-social-research"),
+            Some(SkillMetric::TaxSocial)
+        );
+        assert_eq!(
+            SkillMetric::from_resource_uri("dacrel://skills/first-query"),
+            Some(SkillMetric::FirstQuery)
+        );
+        assert_eq!(SkillMetric::from_resource_uri("dacrel://skills/unknown"), None);
     }
 }
