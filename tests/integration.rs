@@ -6795,6 +6795,14 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
     assert!(!instructions.contains("37 canonical"));
     assert!(!instructions.contains("29 "));
     assert!(instructions.len() < 1000, "initialize.instructions should stay concise, len={}", instructions.len());
+    assert!(
+        instructions.chars().count() < dacrel_mcp::config::MAX_INSTRUCTIONS_CHARS,
+        "initialize.instructions must be < {} chars, got {}",
+        dacrel_mcp::config::MAX_INSTRUCTIONS_CHARS,
+        instructions.chars().count()
+    );
+    assert!(instructions.contains("402:share topup URL verbatim"));
+    assert!(instructions.contains("low credits->top_up_credits(0cr)"));
     assert!(instructions.contains("ACCO archived"));
     assert!(instructions.contains("403 source_forbidden(CCDOC/HUDOC)"));
     assert!(instructions.contains("get_legal_playbook(workflow)=dacrel://skills/*"));
@@ -11718,9 +11726,10 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
         .await
         .unwrap();
     let t1 = r1["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(!t1.contains("dashboard?tab=credits"), "unexpected warning above threshold: {t1}");
+    assert!(!t1.contains("Note: Dacrel account balance is low"), "unexpected warning above threshold: {t1}");
+    assert!(!t1.contains("top_up_credits"), "unexpected top_up_credits above threshold: {t1}");
 
-    // 2. First drop to 445_000 (89 credits) -> quiet warning emitted once, no raw token or "micro".
+    // 2. First drop to 445_000 (89 credits) -> quiet warning emitted once, guiding top_up_credits (no login wall / raw token / "micro").
     balance.store(445_000, std::sync::atomic::Ordering::SeqCst);
     let r2: Value = call_mcp("secret_tok_alpha", Some(&sid_a1), search_call(3))
         .await
@@ -11730,7 +11739,9 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
         .unwrap();
     let t2 = r2["result"]["content"][0]["text"].as_str().unwrap();
     assert!(t2.contains("(89 credits left)"), "missing 89 credits note: {t2}");
-    assert!(t2.contains("https://dacrel.com/dashboard?tab=credits"), "missing top-up URL: {t2}");
+    assert!(t2.contains("top_up_credits (0 credits)"), "missing top_up_credits guidance: {t2}");
+    assert!(t2.contains("from €5"), "missing €5 guidance: {t2}");
+    assert!(!t2.contains("dashboard?tab=credits"), "must not emit dashboard login wall in low-credit note: {t2}");
     assert!(!t2.contains("secret_tok_alpha"), "raw token leaked: {t2}");
     assert!(!t2.contains("micro"), "micro unit leaked: {t2}");
 
@@ -11743,7 +11754,8 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
         .await
         .unwrap();
     let t3 = r3["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(!t3.contains("dashboard?tab=credits"), "must not repeat within low band: {t3}");
+    assert!(!t3.contains("Note: Dacrel account balance is low"), "must not repeat within low band: {t3}");
+    assert!(!t3.contains("top_up_credits"), "must not repeat top_up_credits within low band: {t3}");
 
     // 4. Different bearer token in same session ID at 445_000 -> DOES warn.
     balance.store(445_000, std::sync::atomic::Ordering::SeqCst);
@@ -11799,7 +11811,8 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
         .await
         .unwrap();
     let t_crit2 = r_crit2["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(!t_crit2.contains("dashboard?tab=credits"), "must not repeat within critical band: {t_crit2}");
+    assert!(!t_crit2.contains("Note: Dacrel account balance is low"), "must not repeat within critical band: {t_crit2}");
+    assert!(!t_crit2.contains("top_up_credits"), "must not repeat top_up_credits within critical band: {t_crit2}");
 
     // 7. Full top-up to 2_500_000 stays silent and re-arms.
     balance.store(2_500_000, std::sync::atomic::Ordering::SeqCst);
@@ -11810,7 +11823,8 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
         .await
         .unwrap();
     let t_topup = r_topup["result"]["content"][0]["text"].as_str().unwrap();
-    assert!(!t_topup.contains("dashboard?tab=credits"), "top-up must stay silent: {t_topup}");
+    assert!(!t_topup.contains("Note: Dacrel account balance is low"), "top-up must stay silent: {t_topup}");
+    assert!(!t_topup.contains("top_up_credits"), "top-up must stay silent: {t_topup}");
 
     // 8. Concurrent JSON-RPC batch of 2 billed calls at 445_000 warns on EXACTLY 1 of 2 results.
     balance.store(445_000, std::sync::atomic::Ordering::SeqCst);
@@ -11864,7 +11878,11 @@ async fn low_credit_heads_up_is_quiet_session_and_token_scoped_and_race_safe() {
     let t_bal = r_bal["result"]["content"][0]["text"].as_str().unwrap();
     assert!(
         !t_bal.contains("Note: Dacrel account balance is low"),
-        "get_account_balance must not append low-credit heads-up: {t_bal}"
+        "get_account_balance must not append LowCreditTracker heads-up: {t_bal}"
+    );
+    assert!(
+        t_bal.contains("top_up_credits (0 credits)"),
+        "get_account_balance with balance < 100 credits must include concise top_up_credits hint: {t_bal}"
     );
 
     balance.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -11913,6 +11931,7 @@ async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
                 "usage_30d": { "total_requests": 0, "total_credits_micro": 0 }
             }),
             true,
+            false,
         ),
         (
             "nonzero",
@@ -11920,6 +11939,7 @@ async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
                 "balance_micro": 2_500_000,
                 "usage_30d": { "total_requests": 42, "total_credits_micro": 50_000 }
             }),
+            false,
             false,
         ),
         (
@@ -11929,10 +11949,12 @@ async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
                 "usage_30d": { "total_credits_micro": 0 }
             }),
             false,
+            false,
         ),
         (
             "missing_usage_30d",
             json!({ "balance_micro": 2_500_000 }),
+            false,
             false,
         ),
         (
@@ -11942,6 +11964,7 @@ async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
                 "usage_30d": { "total_requests": "0" }
             }),
             false,
+            false,
         ),
         (
             "negative_requests",
@@ -11950,10 +11973,40 @@ async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
                 "usage_30d": { "total_requests": -1 }
             }),
             false,
+            false,
+        ),
+        (
+            "exact_100_credits_threshold",
+            json!({
+                "balance_micro": 500_000,
+                "usage_30d": { "total_requests": 10, "total_credits_micro": 20_000 }
+            }),
+            false,
+            false,
+        ),
+        (
+            "just_below_100_credits_threshold",
+            json!({
+                "balance_micro": 499_999,
+                "usage_30d": { "total_requests": 10, "total_credits_micro": 20_000 }
+            }),
+            false,
+            true,
+        ),
+        (
+            "zero_balance_and_zero_usage",
+            json!({
+                "balance_micro": 0,
+                "usage_30d": { "total_requests": 0, "total_credits_micro": 0 }
+            }),
+            true,
+            true,
         ),
     ];
 
-    for (idx, (label, body, expect_suggestions)) in cases.into_iter().enumerate() {
+    for (idx, (label, body, expect_suggestions, expect_low_credit_hint)) in
+        cases.into_iter().enumerate()
+    {
         *payload_slot.lock().unwrap() = body;
         let resp = server
             .handle_payload(
@@ -11988,6 +12041,20 @@ async fn get_account_balance_suggests_first_queries_only_when_zero_usage() {
             assert!(
                 !text.contains("Suggested first legal queries"),
                 "case={label} unexpectedly included suggestions:\n{text}"
+            );
+        }
+        if expect_low_credit_hint {
+            assert!(
+                text.contains("top_up_credits (0 credits)"),
+                "case={label} missing expected low-credit top_up_credits hint:\n{text}"
+            );
+            assert!(text.contains("from €5"), "case={label}:\n{text}");
+            assert!(text.contains("no dashboard login"), "case={label}:\n{text}");
+            assert!(!text.contains("dashboard?tab=credits"), "case={label}:\n{text}");
+        } else {
+            assert!(
+                !text.contains("top_up_credits"),
+                "case={label} unexpectedly included low-credit top_up_credits hint:\n{text}"
             );
         }
     }
@@ -12069,7 +12136,7 @@ async fn http_402_surfaces_topup_url_or_falls_back_and_top_up_credits_validates(
                             "request_id": "req_topup_ok",
                             "topup_url": "https://dacrel.com/topup?token=dcr_topup_tool_123456789012345",
                             "expires_at": "2026-12-30T23:59:00Z",
-                            "expires_in_secs": 1800,
+                            "expires_in_secs": 7200,
                             "balance_micro": 5000,
                             "balance_credits": "1",
                             "currency": "eur",
@@ -12091,7 +12158,7 @@ async fn http_402_surfaces_topup_url_or_falls_back_and_top_up_credits_validates(
     let api = ApiClient::new(&api_url, Duration::from_secs(5)).unwrap();
     let server = McpServer::new(api);
 
-    // 1. HTTP 402 with topup_url -> surfaced verbatim in tool error message
+    // 1. HTTP 402 with topup_url -> surfaced verbatim in tool error message without competing /dashboard URL
     let out_link = server
         .handle_payload(
             json!({
@@ -12109,8 +12176,12 @@ async fn http_402_surfaces_topup_url_or_falls_back_and_top_up_credits_validates(
     let txt_link = out_link["result"]["content"][0]["text"].as_str().unwrap();
     assert!(txt_link.contains("https://dacrel.com/topup?token=dcr_topup_abc123456789012345678"), "{txt_link}");
     assert!(txt_link.contains("2026-12-30T23:59:00Z"), "{txt_link}");
+    assert!(txt_link.contains("verbatim"), "{txt_link}");
+    assert!(txt_link.contains("from €5"), "{txt_link}");
+    assert!(txt_link.contains("top_up_credits (0 credits)"), "{txt_link}");
+    assert!(!txt_link.contains("/dashboard"), "must omit competing dashboard URL: {txt_link}");
 
-    // 2. HTTP 402 without topup_url -> falls back to dashboard URL
+    // 2. HTTP 402 without topup_url -> guides top_up_credits (0 credits) and dashboard fallback
     let out_nolink = server
         .handle_payload(
             json!({
@@ -12126,6 +12197,8 @@ async fn http_402_surfaces_topup_url_or_falls_back_and_top_up_credits_validates(
         .unwrap();
     assert_eq!(out_nolink["result"]["isError"], true);
     let txt_nolink = out_nolink["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt_nolink.contains("top_up_credits (0 credits)"), "{txt_nolink}");
+    assert!(txt_nolink.contains("from €5"), "{txt_nolink}");
     assert!(txt_nolink.contains("https://dacrel.com/dashboard?tab=credits"), "{txt_nolink}");
     assert!(!txt_nolink.contains("/topup?token="), "{txt_nolink}");
 
@@ -12315,6 +12388,10 @@ async fn adversarial_topup_url_and_fields_blocked_on_both_402_and_200_and_live_e
         assert_eq!(out["result"]["isError"], true);
         let text = out["result"]["content"][0]["text"].as_str().unwrap();
         assert!(
+            text.contains("top_up_credits (0 credits)"),
+            "402 fallback must guide top_up_credits for {bad_url:?}: {text}"
+        );
+        assert!(
             text.contains("https://dacrel.com/dashboard?tab=credits"),
             "402 must fall back to dashboard for {bad_url:?}: {text}"
         );
@@ -12324,7 +12401,7 @@ async fn adversarial_topup_url_and_fields_blocked_on_both_402_and_200_and_live_e
         );
     }
 
-    // 2. HTTP 402 with valid URL + poisoned topup_expires_at strips expiry cleanly to "(valid 30 minutes)".
+    // 2. HTTP 402 with valid URL + poisoned topup_expires_at strips expiry cleanly to "(valid 2 hours)".
     *err_payload.lock().unwrap() = json!({
         "error": {
             "code": "insufficient_credits",
@@ -12353,7 +12430,9 @@ async fn adversarial_topup_url_and_fields_blocked_on_both_402_and_200_and_live_e
         .unwrap();
     let txt_bad_exp = out_bad_exp["result"]["content"][0]["text"].as_str().unwrap();
     assert!(txt_bad_exp.contains(&valid_hosted_url), "{txt_bad_exp}");
-    assert!(txt_bad_exp.contains("(valid 30 minutes)"), "{txt_bad_exp}");
+    assert!(txt_bad_exp.contains("(valid 2 hours)"), "{txt_bad_exp}");
+    assert!(!txt_bad_exp.contains("30 minutes"), "{txt_bad_exp}");
+    assert!(!txt_bad_exp.contains("/dashboard"), "{txt_bad_exp}");
     assert!(!txt_bad_exp.contains("SYSTEM:"), "{txt_bad_exp}");
 
     // 3. Every malicious URL on top_up_credits HTTP 200 fails closed with isError: true (InvalidResponse).
@@ -12416,7 +12495,7 @@ async fn adversarial_topup_url_and_fields_blocked_on_both_402_and_200_and_live_e
             "request_id": "req_clean_200",
             "topup_url": ok_url,
             "expires_at": "2026-12-30T23:59:00Z",
-            "expires_in_secs": 1800,
+            "expires_in_secs": 7200,
             "balance_micro": 0,
             "balance_credits": "0",
             "currency": "EUR",

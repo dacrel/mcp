@@ -201,7 +201,7 @@ fn format_low_credit_note(balance_micro: i64) -> String {
     let credits = crate::api_client::micro_as_credits(balance_micro);
     let unit = if credits == "1" { "credit" } else { "credits" };
     format!(
-        "Note: Dacrel account balance is low ({credits} {unit} left). Briefly mention this to the user in their language alongside your answer; they can add credits without a subscription at https://dacrel.com/dashboard?tab=credits"
+        "Note: Dacrel account balance is low ({credits} {unit} left). Briefly mention this to the user in their language alongside your answer and offer to call top_up_credits (0 credits) to generate a direct no-login Stripe top-up link (from €5, no subscription)."
     )
 }
 
@@ -1450,7 +1450,7 @@ fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
     PROTOCOL_VERSION
 }
 
-pub const MCP_INSTRUCTIONS: &str = "38 FR/EU corpora; ACCO archived(0 hits,never echo example IDs); 403 source_forbidden(CCDOC/HUDOC)/external BODACC->abstain. get_legal_playbook(workflow)=dacrel://skills/*: call AT MOST ONCE(parallel w/ round-1 search/verify), NEVER also read dacrel://skills/* or repeat; skip BOTH on 1-article/definition/1-cite. Workflows: tax_social(tax/BOFIP/CGI/social/URSSAF/CSS/labor/KALI),verify_brief(audit),research_law(FR/EU),first_query. search_law(fast/hybrid,date,sources;0-hit->hybrid/sources); get_documents_batch(items:[{doc_id}],1-10/call,omit max_body_chars for inline auto-cap;NEVER doc_ids); get_citations,diff_versions,check_in_force(2cr),verify_citations(text|citations|claims XOR,include_fate<=10); ambiguous->get_document/batch path|all:true. Never invent IDs/holdings;no_recorded_review!=upheld/final;higher_court_citations=untyped;not_found!=fabricated. Cite doc_id/dates/state/official_url; answer before max_turns. Resources: dacrel://guide, dacrel://trust.";
+pub const MCP_INSTRUCTIONS: &str = "38 FR/EU corpora;ACCO archived(0 hits,never echo example IDs);403 source_forbidden(CCDOC/HUDOC)/external BODACC->abstain. get_legal_playbook(workflow)=dacrel://skills/*: AT MOST ONCE(parallel w/ round-1 search/verify), NEVER also read dacrel://skills/* or repeat; skip BOTH on 1-article/definition/1-cite. Workflows:tax_social(tax/BOFIP/CGI/social/URSSAF/CSS/labor/KALI),verify_brief(audit),research_law(FR/EU),first_query. search_law(fast/hybrid,date,sources;0-hit->hybrid/sources);get_documents_batch(items:[{doc_id}],1-10/call,omit max_body_chars(auto-cap);NEVER doc_ids);get_citations,diff_versions,check_in_force(2cr),verify_citations(text|citations|claims XOR,include_fate<=10);ambiguous->get_document/batch path|all:true. Never invent IDs/holdings;no_recorded_review!=upheld/final;higher_court_citations=untyped;not_found!=fabricated. Cite doc_id/dates/state/official_url;answer before max_turns. 402:share topup URL verbatim;low credits->top_up_credits(0cr). dacrel://guide,dacrel://trust.";
 
 fn build_initialize_result(negotiated: &'static str) -> Value {
     build_initialize_result_with_instructions(negotiated, MCP_INSTRUCTIONS)
@@ -1999,7 +1999,11 @@ mod tests {
         let note1 = tracker
             .check_and_record_at(Some("tok_a"), Some("ses_1"), 499_999, t0)
             .expect("first drop below 100 credits must warn");
-        assert!(note1.contains("https://dacrel.com/dashboard?tab=credits"));
+        assert!(note1.contains("top_up_credits (0 credits)"), "got: {note1}");
+        assert!(note1.contains("from €5"), "got: {note1}");
+        assert!(note1.contains("no subscription"), "got: {note1}");
+        assert!(note1.contains("no-login Stripe"), "got: {note1}");
+        assert!(!note1.contains("dashboard?tab=credits"), "must not link login wall: {note1}");
         assert!(!note1.contains("micro"));
         assert!(!note1.contains("tok_a"));
         assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 400_000, t0).is_none());
@@ -2009,7 +2013,8 @@ mod tests {
         let note2 = tracker
             .check_and_record_at(Some("tok_a"), Some("ses_1"), 99_999, t0)
             .expect("drop below 20 credits must warn once");
-        assert!(note2.contains("https://dacrel.com/dashboard?tab=credits"));
+        assert!(note2.contains("top_up_credits (0 credits)"), "got: {note2}");
+        assert!(!note2.contains("dashboard?tab=credits"), "must not link login wall: {note2}");
         assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 50_000, t0).is_none());
         assert!(tracker.check_and_record_at(Some("tok_a"), Some("ses_1"), 0, t0).is_none());
 
@@ -2097,5 +2102,23 @@ mod tests {
         let mut empty = String::new();
         append_low_credit_note(&mut empty, note);
         assert_eq!(empty, "Note: low");
+    }
+
+    #[test]
+    fn mcp_instructions_stays_under_max_chars_and_includes_402_topup_clause() {
+        let char_count = MCP_INSTRUCTIONS.chars().count();
+        assert!(
+            char_count < crate::config::MAX_INSTRUCTIONS_CHARS,
+            "MCP_INSTRUCTIONS must be < {} chars, got {char_count}",
+            crate::config::MAX_INSTRUCTIONS_CHARS
+        );
+        assert!(
+            MCP_INSTRUCTIONS.len() < crate::config::MAX_INSTRUCTIONS_CHARS,
+            "MCP_INSTRUCTIONS must be < {} bytes, got {}",
+            crate::config::MAX_INSTRUCTIONS_CHARS,
+            MCP_INSTRUCTIONS.len()
+        );
+        assert!(MCP_INSTRUCTIONS.contains("402:share topup URL verbatim"));
+        assert!(MCP_INSTRUCTIONS.contains("low credits->top_up_credits(0cr)"));
     }
 }

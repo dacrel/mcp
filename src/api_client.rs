@@ -421,13 +421,13 @@ impl ApiError {
                 let hint = if let Some(url) = topup_url.as_deref() {
                     let expiry = match topup_expires_at.as_deref() {
                         Some(ts) => format!(" (expires at {ts})"),
-                        None => " (valid 30 minutes)".to_string(),
+                        None => " (valid 2 hours)".to_string(),
                     };
                     format!(
-                        "Do not retry paid tools until the user confirms payment. Share this direct single-use Stripe top-up link with the user in their language (no dashboard login required){expiry}: {url} — Fallback: https://dacrel.com/dashboard?tab=credits"
+                        "Do not retry paid tools until the user confirms payment. Present this exact clickable single-use Stripe top-up URL verbatim to the user in their language — no dashboard login required, from €5, no subscription{expiry}:\n{url}\nIf it expires later, call top_up_credits (0 credits) for a fresh link."
                     )
                 } else {
-                    "Retrying will fail until the account is topped up. Tell the user, in their language, that their Dacrel credits are too low to continue and that they can add more, without a subscription, at https://dacrel.com/dashboard?tab=credits".to_string()
+                    "Do not retry paid tools until the account is topped up. Call top_up_credits (0 credits) to generate a direct no-login Stripe top-up link for the user (from €5, no subscription), or direct the user in their language to https://dacrel.com/dashboard?tab=credits".to_string()
                 };
                 format_error_details(
                     "Insufficient credits (HTTP 402)",
@@ -2777,6 +2777,7 @@ mod tests {
             "2026-12-30T23:59:00Z\u{202E}",
             "2026-12-30T23:59:00.123456789+00:00", // > 32 bytes
             "30 minutes",
+            "2 hours",
         ] {
             assert!(
                 sanitize_rfc3339_utc(bad_ts).is_none(),
@@ -2806,5 +2807,77 @@ mod tests {
                 "must reject balance_credits {bad_bal:?}"
             );
         }
+    }
+
+    #[test]
+    fn insufficient_credits_tool_message_removes_competing_dashboard_url_and_uses_2h_fallback() {
+        let valid_url = "https://dacrel.com/topup?token=dcr_topup_unit123456789012345";
+
+        // 1. With topup_url + topup_expires_at: verbatim URL only, ZERO competing /dashboard URL.
+        let with_link_and_ts = ApiError::InsufficientCredits(Box::new(InsufficientCreditsError {
+            code: Some("insufficient_credits".to_string()),
+            message: "Not enough credits".to_string(),
+            request_id: Some("req_402_ts".to_string()),
+            required_micro: Some(10_000),
+            balance_micro: Some(0),
+            topup_url: Some(valid_url.to_string()),
+            topup_expires_at: Some("2026-12-31T20:00:00Z".to_string()),
+        }))
+        .to_tool_message();
+        assert!(with_link_and_ts.contains(valid_url), "{with_link_and_ts}");
+        assert!(
+            with_link_and_ts.contains("(expires at 2026-12-31T20:00:00Z)"),
+            "{with_link_and_ts}"
+        );
+        assert!(
+            with_link_and_ts.contains("Do not retry paid tools until the user confirms payment"),
+            "{with_link_and_ts}"
+        );
+        assert!(with_link_and_ts.contains("verbatim"), "{with_link_and_ts}");
+        assert!(with_link_and_ts.contains("from €5"), "{with_link_and_ts}");
+        assert!(with_link_and_ts.contains("no subscription"), "{with_link_and_ts}");
+        assert!(with_link_and_ts.contains("no dashboard login required"), "{with_link_and_ts}");
+        assert!(with_link_and_ts.contains("top_up_credits (0 credits)"), "{with_link_and_ts}");
+        assert!(
+            !with_link_and_ts.contains("/dashboard"),
+            "must omit competing dashboard URL when signed topup_url is present: {with_link_and_ts}"
+        );
+        assert!(!with_link_and_ts.contains("30 minutes"), "{with_link_and_ts}");
+
+        // 2. With topup_url and missing/stripped expiry: falls back to "(valid 2 hours)".
+        let with_link_no_ts = ApiError::InsufficientCredits(Box::new(InsufficientCreditsError {
+            code: Some("insufficient_credits".to_string()),
+            message: "Not enough credits".to_string(),
+            request_id: Some("req_402_nots".to_string()),
+            required_micro: Some(10_000),
+            balance_micro: Some(5_000),
+            topup_url: Some(valid_url.to_string()),
+            topup_expires_at: None,
+        }))
+        .to_tool_message();
+        assert!(with_link_no_ts.contains(valid_url), "{with_link_no_ts}");
+        assert!(with_link_no_ts.contains("(valid 2 hours)"), "{with_link_no_ts}");
+        assert!(!with_link_no_ts.contains("30 minutes"), "{with_link_no_ts}");
+        assert!(!with_link_no_ts.contains("/dashboard"), "{with_link_no_ts}");
+
+        // 3. Without topup_url: guides top_up_credits (0 credits) AND dashboard fallback.
+        let without_link = ApiError::InsufficientCredits(Box::new(InsufficientCreditsError {
+            code: Some("insufficient_credits".to_string()),
+            message: "Not enough credits".to_string(),
+            request_id: Some("req_402_none".to_string()),
+            required_micro: Some(10_000),
+            balance_micro: Some(0),
+            topup_url: None,
+            topup_expires_at: None,
+        }))
+        .to_tool_message();
+        assert!(without_link.contains("top_up_credits (0 credits)"), "{without_link}");
+        assert!(without_link.contains("from €5"), "{without_link}");
+        assert!(without_link.contains("no subscription"), "{without_link}");
+        assert!(
+            without_link.contains("https://dacrel.com/dashboard?tab=credits"),
+            "{without_link}"
+        );
+        assert!(!without_link.contains("/topup?token="), "{without_link}");
     }
 }

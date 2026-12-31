@@ -11,6 +11,7 @@ use crate::api_client::{
     TopupLinkRequest, VerifyRequest, micro_as_credits, sanitize_balance_credits,
     sanitize_rfc3339_utc,
 };
+use crate::mcp::LOW_CREDIT_THRESHOLD_MICRO;
 use crate::mcp::resources::SkillCatalog;
 use crate::metrics::{SkillMetric, ToolMetric};
 
@@ -4791,11 +4792,11 @@ fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> St
         return out;
     };
 
-    if let Some(balance) = obj
+    let balance_micro = obj
         .get("balance_micro")
         .and_then(Value::as_i64)
-        .or(meta.balance_micro)
-    {
+        .or(meta.balance_micro);
+    if let Some(balance) = balance_micro {
         let _ = writeln!(out, "Balance: {} credits", micro_as_credits(balance));
     }
 
@@ -4814,6 +4815,14 @@ fn format_account_balance_response(value: &Value, meta: &ResponseMetadata) -> St
              - verify_citations: verify citations in a brief (e.g. art. 1382, art. 1240, art. L. 1235-3 C. civ.)\n\
              - check_in_force: check art. 1134 C. civ. as of 2015-06-01 with include_fate=true\n\
              - diff_versions: redline art. L. 1235-3 C. trav. between 2017-01-01 and 2018-01-01\n",
+        );
+    }
+
+    if let Some(balance) = balance_micro
+        && balance < LOW_CREDIT_THRESHOLD_MICRO
+    {
+        out.push_str(
+            "\nTop-up: Balance is low — you can call top_up_credits (0 credits) to generate a direct Stripe checkout link for the user (from €5, no dashboard login, no subscription).\n",
         );
     }
 
@@ -7112,5 +7121,47 @@ mod tests {
         write_timeline_entries(&mut tl_out, &many_versions);
         assert!(tl_out.contains("... and 5 more version(s) omitted"), "{tl_out}");
         assert!(!tl_out.contains("structuredContent"), "{tl_out}");
+    }
+
+    #[test]
+    fn format_account_balance_emits_low_credit_topup_hint_only_below_threshold() {
+        let default_meta = ResponseMetadata::default();
+
+        // At or above threshold (500_000 micro = 100 credits) -> silent.
+        for bal in [LOW_CREDIT_THRESHOLD_MICRO, 2_500_000] {
+            let text =
+                format_account_balance_response(&json!({ "balance_micro": bal }), &default_meta);
+            assert!(
+                !text.contains("top_up_credits"),
+                "unexpected low-credit hint at balance_micro={bal}:\n{text}"
+            );
+        }
+
+        // Below threshold (499_999, 0, negative) -> concise 1-line top_up_credits guidance, no dashboard URL.
+        for bal in [LOW_CREDIT_THRESHOLD_MICRO - 1, 0, -5_000] {
+            let text =
+                format_account_balance_response(&json!({ "balance_micro": bal }), &default_meta);
+            assert!(
+                text.contains("top_up_credits (0 credits)"),
+                "missing top_up_credits hint at balance_micro={bal}:\n{text}"
+            );
+            assert!(text.contains("from €5"), "{text}");
+            assert!(text.contains("no dashboard login"), "{text}");
+            assert!(!text.contains("dashboard?tab=credits"), "{text}");
+            assert!(!text.contains("micro"), "{text}");
+            assert!(!text.contains("Note: Dacrel account balance is low"), "{text}");
+        }
+
+        // Header-only fallback (`meta.balance_micro`) honors the exact same threshold.
+        let low_header_meta = ResponseMetadata {
+            balance_micro: Some(LOW_CREDIT_THRESHOLD_MICRO - 1),
+            ..ResponseMetadata::default()
+        };
+        let from_hdr = format_account_balance_response(&json!({}), &low_header_meta);
+        assert!(from_hdr.contains("top_up_credits (0 credits)"), "{from_hdr}");
+
+        // Missing balance in both JSON and header fails closed (does not assume low balance).
+        let missing = format_account_balance_response(&json!({}), &default_meta);
+        assert!(!missing.contains("top_up_credits"), "{missing}");
     }
 }
