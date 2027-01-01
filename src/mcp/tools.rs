@@ -7,9 +7,9 @@ use tracing::Instrument as _;
 
 use crate::api_client::{
     ApiClient, ApiError, BatchLookupRequest, CitedClaim, DiffRequest, FeedbackRequest, GraphRequest,
-    InForceRequest, LookupOutcome, LookupRequest, ResponseMetadata, SearchRequest,
-    TopupLinkRequest, VerifyRequest, micro_as_credits, sanitize_balance_credits,
-    sanitize_rfc3339_utc,
+    InForceRequest, LookupOutcome, LookupRequest, NeverEffectiveVersionView, PendingAmendment,
+    ResponseMetadata, SearchRequest, TopupLinkRequest, VerifyRequest, micro_as_credits,
+    sanitize_balance_credits, sanitize_rfc3339_utc,
 };
 use crate::mcp::LOW_CREDIT_THRESHOLD_MICRO;
 use crate::mcp::resources::SkillCatalog;
@@ -161,7 +161,7 @@ pub fn list_tool_definitions_with_options(include_playbook_tool: bool) -> Vec<Va
                         "type": "string",
                         "minLength": 1,
                         "maxLength": 4096,
-                        "description": "Legal query, keywords, or citation."
+                        "description": "Statutory FR keywords/citation (no prose); pair acronyms/nums w/ full terms (PTZ prêt à taux zéro, DPE, RSA, CDD, 35 trente-cinq)."
                     },
                     "mode": {
                         "type": "string",
@@ -172,7 +172,7 @@ pub fn list_tool_definitions_with_options(include_playbook_tool: bool) -> Vec<Va
                     "date": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "In-force date filter (YYYY-MM-DD; alias: as_of_date)."
+                        "description": "In-force date (YYYY-MM-DD; alias: as_of_date); future/recent: check get_citations(cited_by,JORF)."
                     },
                     "as_of_date": {
                         "type": "string",
@@ -182,7 +182,7 @@ pub fn list_tool_definitions_with_options(include_playbook_tool: bool) -> Vec<Va
                     "decision_date_from": {
                         "type": "string",
                         "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
-                        "description": "Min decision/publication date (YYYY-MM-DD)."
+                        "description": "Min decision/pub date (YYYY-MM-DD; case law & recent JORF laws)."
                     },
                     "decision_date_to": {
                         "type": "string",
@@ -205,7 +205,7 @@ pub fn list_tool_definitions_with_options(include_playbook_tool: bool) -> Vec<Va
                         "type": "array",
                         "maxItems": 64,
                         "items": { "type": "string", "minLength": 1, "maxLength": 64 },
-                        "description": "Source allowlist (e.g. ['LEGI','CASS','JADE','DCE','BOFIP','EURLEX'])."
+                        "description": "Source allowlist (['LEGI','JORF','SPPART'] for city+national; e.g. LEGI,CASS,JADE,DCE,BOFIP)."
                     },
                     "exclude": {
                         "type": "array",
@@ -1117,7 +1117,7 @@ async fn handle_search_law(
 
     // Compact defaults whenever include_contents is false or omitted:
     // - limit defaults to 5 (instead of gateway's 10)
-    // - include_snippets defaults to true with snippet_max_chars=300
+    // - include_snippets defaults to true with snippet_max_chars=180
     // - include_visas defaults to false (opt-in to avoid per-hit visa bloat)
     let include_snippets = if args.include_contents == Some(true) {
         args.include_snippets
@@ -2844,6 +2844,53 @@ fn format_search_response(
     out
 }
 
+/// Compact corpus / normative-tier label for every public Dacrel dataset so consumers
+/// and agents immediately distinguish consolidated codes, Official Journal texts, court
+/// decisions, collective bargaining agreements, doctrine, and practical guides.
+fn corpus_normative_badge(source: &str) -> Option<&'static str> {
+    match source.trim().to_ascii_uppercase().as_str() {
+        "LEGI" => Some("LEGI — Texte consolidé"),
+        "JORF" => Some("JORF — Journal officiel"),
+        "KALI" => Some("KALI — Convention collective"),
+        "BOCC" => Some("BOCC — Bulletin conventions collectives"),
+        "ACCO" => Some("ACCO — Accord d'entreprise"),
+        "CONSTIT" => Some("CONSTIT — Conseil constitutionnel"),
+        "CASS" => Some("CASS — Cour de cassation (Bulletin)"),
+        "INCA" => Some("INCA — Cour de cassation (Inédit)"),
+        "JUDICC" => Some("JUDICC — Cour de cassation"),
+        "CAPP" => Some("CAPP — Cour d'appel"),
+        "JUDILIBRE" => Some("JUDILIBRE — Décision judiciaire"),
+        "DCE" => Some("DCE — Conseil d'État"),
+        "JADE" => Some("JADE — Juridiction administrative"),
+        "DCA" => Some("DCA — Cour administrative d'appel"),
+        "DTA" => Some("DTA — Tribunal administratif"),
+        "JUFI" => Some("JUFI — Juridiction financière"),
+        "CEAVIS" => Some("CEAVIS — Avis Conseil d'État"),
+        "BOFIP" => Some("BOFIP — Doctrine fiscale"),
+        "CONVFISC" => Some("CONVFISC — Convention fiscale"),
+        "CIRCULAIRES" => Some("CIRCULAIRES — Circulaire ministérielle"),
+        "CNIL" => Some("CNIL — Délibération CNIL"),
+        "ADLC" => Some("ADLC — Autorité de la concurrence"),
+        "CADA" => Some("CADA — Avis CADA"),
+        "EDPB" => Some("EDPB — Lignes directrices CEPD"),
+        "EURLEX" => Some("EURLEX — Droit UE"),
+        "EUCONS" => Some("EUCONS — Droit UE consolidé"),
+        "SPPART" => Some("SPPART — Fiche pratique (Particuliers)"),
+        "SPPRO" => Some("SPPRO — Fiche pratique (Entreprendre)"),
+        "FICHESTRAVAIL" => Some("FICHESTRAVAIL — Fiche Ministère du Travail"),
+        "NATINF" => Some("NATINF — Nomenclature infractions"),
+        "DOLE" => Some("DOLE — Dossier législatif"),
+        "ANQ" => Some("ANQ — Question écrite AN"),
+        "SEQ" => Some("SEQ — Question parlementaire Sénat"),
+        "DEBATS" => Some("DEBATS — Débats AN"),
+        "SENATCRI" => Some("SENATCRI — Comptes rendus Sénat"),
+        "ANAMEND" => Some("ANAMEND — Amendement AN"),
+        "AMELI" => Some("AMELI — Amendement Sénat"),
+        "ANRAPPORT" => Some("ANRAPPORT — Rapport parlementaire"),
+        _ => None,
+    }
+}
+
 fn format_hit_item(
     out: &mut String,
     rank: usize,
@@ -2858,9 +2905,11 @@ fn format_hit_item(
 
     let source = str_field(obj, "source");
     let id = str_field(obj, "id");
+    let doc_id = str_field(obj, "doc_id");
+    let effective_source = source.or_else(|| doc_id.and_then(|d| d.split_once(':').map(|(s, _)| s)));
 
     let _ = write!(out, "{rank}. ");
-    if let Some(did) = str_field(obj, "doc_id") {
+    if let Some(did) = doc_id {
         out.push_str(did);
     } else if let (Some(s), Some(i)) = (source, id) {
         out.push_str(s);
@@ -2890,6 +2939,10 @@ fn format_hit_item(
             out.push_str(" | ");
         }
     };
+    if let Some(badge) = effective_source.and_then(corpus_normative_badge) {
+        write_sep(out);
+        let _ = write!(out, "[{badge}]");
+    }
     if let Some(kind) = str_field(obj, "kind") {
         write_sep(out);
         let _ = write!(out, "kind: {kind}");
@@ -2928,7 +2981,7 @@ fn format_hit_item(
             out.push_str("plenary");
         }
     }
-    if emit_attribution && let Some(url) = str_field(obj, "official_url") {
+    if let Some(url) = str_field(obj, "official_url") {
         write_sep(out);
         let _ = write!(out, "official_url: {url}");
     }
@@ -3750,10 +3803,257 @@ fn format_graph_response(
     out
 }
 
+fn is_iso_ymd(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return false;
+    }
+    if !b[0..4].iter().all(u8::is_ascii_digit)
+        || !b[5..7].iter().all(u8::is_ascii_digit)
+        || !b[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let month: u32 = raw[5..7].parse().unwrap_or(0);
+    let day: u32 = raw[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn is_never_effective_version(
+    status: Option<&str>,
+    state: Option<&str>,
+    valid_from: Option<&str>,
+    valid_to: Option<&str>,
+    is_open_ended: bool,
+) -> bool {
+    if status.is_some_and(|s| s.trim().eq_ignore_ascii_case("never_effective")) {
+        return true;
+    }
+    if state.is_some_and(|s| {
+        let t = s.trim();
+        t.eq_ignore_ascii_case("MODIFIE_MORT_NE") || t.eq_ignore_ascii_case("DISJOINT")
+    }) {
+        return true;
+    }
+    if let (Some(vf), Some(vt)) = (valid_from.map(str::trim), valid_to.map(str::trim))
+        && is_iso_ymd(vf)
+        && is_iso_ymd(vt)
+        && vf >= vt
+    {
+        return true;
+    }
+    valid_from.map(str::trim) == Some("2222-02-22")
+        && !is_open_ended
+        && !state.is_some_and(|s| s.trim().eq_ignore_ascii_case("VIGUEUR_DIFF"))
+        && status.is_some_and(|s| {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("abrogated")
+                || t.eq_ignore_ascii_case("superseded")
+                || t.eq_ignore_ascii_case("never_effective")
+        })
+}
+
+fn is_never_effective_json_obj(vobj: &Map<String, Value>) -> bool {
+    let is_open_ended = vobj
+        .get("is_open_ended")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    is_never_effective_version(
+        str_field(vobj, "status"),
+        str_field(vobj, "state"),
+        str_field(vobj, "valid_from"),
+        str_field(vobj, "valid_to"),
+        is_open_ended,
+    )
+}
+
+fn parse_pending_amendments(value: &Value) -> Vec<PendingAmendment> {
+    let Some(items) = value.get("pending_amendments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(mut parsed) = serde_json::from_value::<PendingAmendment>(item.clone()) {
+            parsed.doc_id = parsed.doc_id.trim().to_string();
+            if parsed.doc_id.is_empty() {
+                continue;
+            }
+            parsed.title = parsed.title.trim().to_string();
+            parsed.pub_date = parsed
+                .pub_date
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            parsed.effective_date = parsed
+                .effective_date
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            parsed.official_url = parsed
+                .official_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            parsed.excerpt = parsed
+                .excerpt
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            out.push(parsed);
+        }
+    }
+    out
+}
+
+fn format_pending_amendments_section(
+    out: &mut String,
+    warning: Option<&str>,
+    amendments: &[PendingAmendment],
+    default_singular: &str,
+    default_plural: &str,
+) {
+    const MAX_PENDING_AMENDMENTS: usize = 10;
+    let warning_trimmed = warning.map(str::trim).filter(|s| !s.is_empty());
+    if warning_trimmed.is_none() && amendments.is_empty() {
+        return;
+    }
+
+    let raw_heading = warning_trimmed.unwrap_or(if amendments.len() == 1 {
+        default_singular
+    } else {
+        default_plural
+    });
+
+    if amendments.is_empty() {
+        let _ = writeln!(out, "\nWarning: {raw_heading}");
+        return;
+    }
+
+    let heading = raw_heading.trim_end_matches(['.', ':']);
+    let _ = writeln!(out, "\nWarning: {heading}:");
+    for item in amendments.iter().take(MAX_PENDING_AMENDMENTS) {
+        let _ = write!(out, "- {}", item.doc_id);
+        if !item.title.is_empty() {
+            out.push_str(" — ");
+            out.push_str(&item.title);
+        }
+        out.push('\n');
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if let Some(ref pd) = item.pub_date {
+            meta_parts.push(format!("pub_date: {pd}"));
+        }
+        if let Some(ref ed) = item.effective_date {
+            meta_parts.push(format!("effective_date: {ed}"));
+        }
+        if item.affects_target_dates {
+            meta_parts.push("affects_target_dates: true".to_string());
+        }
+        if let Some(ref url) = item.official_url {
+            meta_parts.push(format!("official_url: {url}"));
+        }
+        if !meta_parts.is_empty() {
+            let _ = writeln!(out, "  {}", meta_parts.join(" | "));
+        }
+        if let Some(ref excerpt) = item.excerpt {
+            let _ = writeln!(out, "  excerpt: {excerpt}");
+        }
+    }
+    if amendments.len() > MAX_PENDING_AMENDMENTS {
+        let remaining = amendments.len() - MAX_PENDING_AMENDMENTS;
+        let _ = writeln!(out, "... and {remaining} more pending amendment(s) omitted.");
+    }
+}
+
+fn push_unique_never_effective(
+    out: &mut Vec<NeverEffectiveVersionView>,
+    item: &Value,
+) {
+    let Ok(mut parsed) = serde_json::from_value::<NeverEffectiveVersionView>(item.clone()) else {
+        return;
+    };
+    parsed.doc_id = parsed.doc_id.trim().to_string();
+    if parsed.doc_id.is_empty() {
+        return;
+    }
+    parsed.state = parsed
+        .state
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    parsed.valid_from = parsed
+        .valid_from
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    parsed.valid_to = parsed
+        .valid_to
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    parsed.is_in_force_as_of = false;
+    if parsed.status.trim().is_empty() {
+        parsed.status = "never_effective".to_string();
+    }
+
+    if let Some(existing) = out.iter_mut().find(|e| {
+        e.doc_id == parsed.doc_id
+            && e.valid_from == parsed.valid_from
+            && e.valid_to == parsed.valid_to
+    }) {
+        if existing.state.is_none() && parsed.state.is_some() {
+            existing.state = parsed.state;
+        }
+        return;
+    }
+    out.push(parsed);
+}
+
 fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata) -> String {
     let versions = value.get("versions").and_then(Value::as_array);
-    let version_count = versions.map(|v| v.len()).unwrap_or(0);
-    let cap = capped_string_capacity(512usize.saturating_add(version_count.saturating_mul(160)));
+    let full_timeline = value.get("full_timeline").and_then(Value::as_array);
+    let pending_amendments = parse_pending_amendments(value);
+    let amendment_warning = value
+        .as_object()
+        .and_then(|o| str_field(o, "amendment_warning"));
+
+    let mut never_effective: Vec<NeverEffectiveVersionView> = Vec::new();
+    if let Some(raw_ne) = value
+        .get("never_effective_versions")
+        .and_then(Value::as_array)
+    {
+        for item in raw_ne {
+            push_unique_never_effective(&mut never_effective, item);
+        }
+    }
+
+    let effective_versions: Option<Vec<&Value>> = versions.map(|list| {
+        let mut eff = Vec::with_capacity(list.len());
+        for item in list {
+            if item.as_object().is_some_and(is_never_effective_json_obj) {
+                push_unique_never_effective(&mut never_effective, item);
+            } else {
+                eff.push(item);
+            }
+        }
+        eff
+    });
+
+    let effective_full_timeline: Option<Vec<&Value>> = full_timeline.map(|list| {
+        let mut eff = Vec::with_capacity(list.len());
+        for item in list {
+            if item.as_object().is_some_and(is_never_effective_json_obj) {
+                push_unique_never_effective(&mut never_effective, item);
+            } else {
+                eff.push(item);
+            }
+        }
+        eff
+    });
+
+    let version_count = effective_versions
+        .as_ref()
+        .map(|v| v.len())
+        .unwrap_or(0)
+        .saturating_add(never_effective.len());
+    let cap = capped_string_capacity(
+        512usize
+            .saturating_add(version_count.saturating_mul(160))
+            .saturating_add(pending_amendments.len().saturating_mul(256)),
+    );
     let mut out = String::with_capacity(cap);
 
     let status = value
@@ -3831,9 +4131,21 @@ fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata
         }
     }
 
-    if let Some(list) = versions {
+    format_pending_amendments_section(
+        &mut out,
+        amendment_warning,
+        &pending_amendments,
+        "A published amendment not yet consolidated into this indexed version may affect the requested date.",
+        "Published amendments not yet consolidated into this indexed version may affect the requested date.",
+    );
+
+    if let Some(ref list) = effective_versions {
         if list.is_empty() {
-            out.push_str("\nVersion timeline: no matching versions found.\n");
+            if never_effective.is_empty() {
+                out.push_str("\nVersion timeline: no matching versions found.\n");
+            } else {
+                out.push_str("\nVersion timeline: no effective versions found.\n");
+            }
         } else {
             let _ = writeln!(out, "\nVersion timeline ({} version(s)):", list.len());
             write_timeline_entries(&mut out, list);
@@ -3842,15 +4154,19 @@ fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata
 
     // Point-in-time answers hide end dates and versions after as_of_date; the gateway
     // adds the history known today so the reader learns of later repeals or rewrites.
-    if let Some(list) = value.get("full_timeline").and_then(Value::as_array) {
-        if !list.is_empty() {
-            let _ = writeln!(
-                out,
-                "\nFull timeline known today ({} version(s); includes changes after as_of_date, statuses judged today):",
-                list.len()
-            );
-            write_timeline_entries(&mut out, list);
-        }
+    if let Some(ref list) = effective_full_timeline
+        && !list.is_empty()
+    {
+        let _ = writeln!(
+            out,
+            "\nFull timeline known today ({} version(s); includes changes after as_of_date, statuses judged today):",
+            list.len()
+        );
+        write_timeline_entries(&mut out, list);
+    }
+
+    if !never_effective.is_empty() {
+        write_never_effective_entries(&mut out, &never_effective);
     }
 
     if let Some(fate) = value.get("normative_fate").and_then(Value::as_object) {
@@ -3861,10 +4177,39 @@ fn format_in_force_response(target: &str, value: &Value, meta: &ResponseMetadata
     out
 }
 
-fn write_timeline_entries(out: &mut String, list: &[Value]) {
+fn write_never_effective_entries(out: &mut String, list: &[NeverEffectiveVersionView]) {
+    const MAX_NEVER_EFFECTIVE_ENTRIES: usize = 15;
+    let _ = writeln!(
+        out,
+        "\nNever-effective versions ({} version(s), not put into force):",
+        list.len()
+    );
+    for item in list.iter().take(MAX_NEVER_EFFECTIVE_ENTRIES) {
+        let interval = match (item.valid_from.as_deref(), item.valid_to.as_deref()) {
+            (Some(vf), Some(vt)) if is_iso_ymd(vf) && is_iso_ymd(vt) && vf >= vt => {
+                format!("planned {vf}, superseded/cancelled before entry {vt}")
+            }
+            (Some(vf), Some(vt)) => format!("planned {vf} -> {vt} (never entered into force)"),
+            (Some(vf), None) => format!("planned {vf} (never entered into force)"),
+            (None, Some(vt)) => format!("cancelled before entry {vt}"),
+            (None, None) => "never entered into force".to_string(),
+        };
+        if let Some(ref st) = item.state {
+            let _ = writeln!(out, "- {} | {interval} | state: {st}", item.doc_id);
+        } else {
+            let _ = writeln!(out, "- {} | {interval} | status: never_effective", item.doc_id);
+        }
+    }
+    if list.len() > MAX_NEVER_EFFECTIVE_ENTRIES {
+        let remaining = list.len() - MAX_NEVER_EFFECTIVE_ENTRIES;
+        let _ = writeln!(out, "... and {remaining} more never-effective version(s) omitted.");
+    }
+}
+
+fn write_timeline_entries<T: std::borrow::Borrow<Value>>(out: &mut String, list: &[T]) {
     const MAX_TIMELINE_ENTRIES: usize = 15;
     for (idx, item) in list.iter().take(MAX_TIMELINE_ENTRIES).enumerate() {
-        if let Some(vobj) = item.as_object() {
+        if let Some(vobj) = item.borrow().as_object() {
             let did = str_field(vobj, "doc_id").unwrap_or("(unknown)");
             let vst = str_field(vobj, "status").unwrap_or("unknown");
             let vf = str_field(vobj, "valid_from").unwrap_or("—");
@@ -4606,7 +4951,17 @@ fn format_diff_response(value: &Value, meta: &ResponseMetadata) -> String {
         .and_then(Value::as_str)
         .map(str::len)
         .unwrap_or(0);
-    let mut out = String::with_capacity(capped_string_capacity(512usize.saturating_add(md_len)));
+    let pending_amendments = parse_pending_amendments(value);
+    let amendment_warning = value
+        .as_object()
+        .and_then(|o| str_field(o, "amendment_warning"));
+    let has_amendment_warning = !pending_amendments.is_empty() || amendment_warning.is_some();
+
+    let mut out = String::with_capacity(capped_string_capacity(
+        512usize
+            .saturating_add(md_len)
+            .saturating_add(pending_amendments.len().saturating_mul(256)),
+    ));
 
     let from_id = value.pointer("/from/doc_id").and_then(Value::as_str);
     let to_id = value.pointer("/to/doc_id").and_then(Value::as_str);
@@ -4630,11 +4985,14 @@ fn format_diff_response(value: &Value, meta: &ResponseMetadata) -> String {
 
     let identical = value.get("identical").and_then(Value::as_bool);
     if let Some(is_same) = identical {
-        let _ = writeln!(
-            out,
-            "Status: {}",
-            if is_same { "identical" } else { "changed" }
-        );
+        let status_label = if is_same && has_amendment_warning {
+            "identical (indexed text)"
+        } else if is_same {
+            "identical"
+        } else {
+            "changed"
+        };
+        let _ = writeln!(out, "Status: {status_label}");
     }
 
     if let Some(stats) = value.get("stats").and_then(Value::as_object) {
@@ -4656,6 +5014,14 @@ fn format_diff_response(value: &Value, meta: &ResponseMetadata) -> String {
         }
     }
 
+    format_pending_amendments_section(
+        &mut out,
+        amendment_warning,
+        &pending_amendments,
+        "Same indexed text. A published amendment may affect these dates.",
+        "Same indexed text. Published amendments may affect these dates.",
+    );
+
     if let Some(md) = value
         .get("unified_markdown")
         .and_then(Value::as_str)
@@ -4666,7 +5032,13 @@ fn format_diff_response(value: &Value, meta: &ResponseMetadata) -> String {
         out.push_str(md);
         out.push('\n');
     } else if identical == Some(true) {
-        out.push_str("\nNo textual differences between the two versions.\n");
+        if has_amendment_warning {
+            out.push_str(
+                "\nNo textual differences in the indexed versions (see pending amendment warning above).\n",
+            );
+        } else {
+            out.push_str("\nNo textual differences between the two versions.\n");
+        }
     }
 
     out
@@ -5041,11 +5413,16 @@ mod tests {
         });
         let text = format_search_response("faute dommage", &modern, &ResponseMetadata::default(), false);
         assert!(text.contains("LEGI:LEGIARTI000032041571 — Code civil — Article 1240"));
+        assert!(text.contains("[LEGI — Texte consolidé]"));
         assert!(text.contains("state: VIGUEUR"));
         assert!(text.contains("snippet: Tout fait quelconque de l'homme"));
         assert!(text.contains("highlights: faute | réparer le dommage"));
-        assert!(!text.contains("official_url:"), "search hits omit official_url to save tokens:\n{text}");
+        assert!(
+            text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"),
+            "search hits must restore per-hit official_url:\n{text}"
+        );
         assert!(text.contains("2. CASS:JURITEXT000011111111"));
+        assert!(text.contains("[CASS — Cour de cassation (Bulletin)]"));
     }
 
     #[test]
@@ -7163,5 +7540,360 @@ mod tests {
         // Missing balance in both JSON and header fails closed (does not assume low balance).
         let missing = format_account_balance_response(&json!({}), &default_meta);
         assert!(!missing.contains("top_up_credits"), "{missing}");
+    }
+
+    #[test]
+    fn format_diff_pending_amendments_renders_warning_and_preserves_backwards_compat() {
+        // 1. L31-10-2 identical indexed diff + LFI 2027 art. 20 pending amendment
+        let l31_payload = json!({
+            "request_id": "req_diff_l31",
+            "elapsed_ms": 14.2,
+            "from": {
+                "doc_id": "LEGI:LEGIARTI000054567279",
+                "title": "Code de la construction et de l'habitation — Article L31-10-2",
+                "state": "VIGUEUR",
+                "date_start": "2027-01-01",
+                "date_end": "2999-01-01",
+                "as_of_date": "2027-03-31",
+                "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000054567279"
+            },
+            "to": {
+                "doc_id": "LEGI:LEGIARTI000054567279",
+                "title": "Code de la construction et de l'habitation — Article L31-10-2",
+                "state": "VIGUEUR",
+                "date_start": "2027-01-01",
+                "date_end": "2999-01-01",
+                "as_of_date": "2027-04-01",
+                "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000054567279"
+            },
+            "identical": true,
+            "stats": {
+                "words_before": 420,
+                "words_after": 420,
+                "words_added": 0,
+                "words_deleted": 0,
+                "changed_ratio": 0.0
+            },
+            "amendment_warning": "Same indexed text. A published amendment may affect these dates.",
+            "pending_amendments": [
+                {
+                    "doc_id": "JORF:JORFARTI000055398727",
+                    "source": "JORF",
+                    "id": "JORFARTI000055398727",
+                    "title": "LOI n° 2026-1330 du 30 décembre 2026 de finances pour 2027 - Article 20",
+                    "pub_date": "2026-12-31",
+                    "effective_date": "2027-04-01",
+                    "affects_target_dates": true,
+                    "official_url": "https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727",
+                    "excerpt": "L'article L. 31-10-2 du code de la construction et de l'habitation est complété..."
+                }
+            ],
+            "unified_markdown": "Texte consolidé identique."
+        });
+        let text = format_diff_response(&l31_payload, &ResponseMetadata::default());
+        assert!(text.contains("Status: identical (indexed text)\n"), "{text}");
+        assert!(
+            text.contains("Warning: Same indexed text. A published amendment may affect these dates:\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- JORF:JORFARTI000055398727 — LOI n° 2026-1330 du 30 décembre 2026 de finances pour 2027 - Article 20\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pub_date: 2026-12-31 | effective_date: 2027-04-01 | affects_target_dates: true | official_url: https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  excerpt: L'article L. 31-10-2 du code de la construction et de l'habitation est complété..."),
+            "{text}"
+        );
+        // Warning must appear BEFORE the redline body so long texts never bury it.
+        let warn_pos = text.find("Warning:").unwrap();
+        let redline_pos = text.find("Redline:").unwrap();
+        assert!(warn_pos < redline_pos, "Warning must precede Redline:\n{text}");
+
+        // 2. Backwards compatibility: identical diff without pending_amendments / amendment_warning
+        let plain_identical = json!({
+            "from": { "doc_id": "LEGI:LEGIARTI000032041571" },
+            "to": { "doc_id": "LEGI:LEGIARTI000032041571" },
+            "identical": true,
+            "stats": { "words_before": 20, "words_after": 20, "words_added": 0, "words_deleted": 0, "changed_ratio": 0.0 }
+        });
+        let plain_text = format_diff_response(&plain_identical, &ResponseMetadata::default());
+        assert!(plain_text.contains("Status: identical\n"), "{plain_text}");
+        assert!(!plain_text.contains("identical (indexed text)"), "{plain_text}");
+        assert!(!plain_text.contains("Warning:"), "{plain_text}");
+        assert!(plain_text.contains("No textual differences between the two versions."), "{plain_text}");
+
+        // 3. Typed serde overlay deserialization matches Gateway #24 schema byte-for-byte
+        let overlay: crate::api_client::DiffAmendmentOverlay =
+            serde_json::from_value(l31_payload).expect("overlay must deserialize");
+        assert_eq!(overlay.pending_amendments.len(), 1);
+        assert_eq!(overlay.pending_amendments[0].doc_id, "JORF:JORFARTI000055398727");
+        assert!(overlay.pending_amendments[0].affects_target_dates);
+        let empty_overlay: crate::api_client::DiffAmendmentOverlay =
+            serde_json::from_value(plain_identical).expect("empty overlay must deserialize");
+        assert!(empty_overlay.amendment_warning.is_none());
+        assert!(empty_overlay.pending_amendments.is_empty());
+    }
+
+    #[test]
+    fn format_in_force_separates_never_effective_versions_defensively_and_renders_future_amendments() {
+        // 1. New Gateway payload: 3 MODIFIE_MORT_NE versions in never_effective_versions + future pending amendment
+        let gw_payload = json!({
+            "status": "in_force",
+            "in_force": true,
+            "as_of_date": "2027-04-01",
+            "active_version": {
+                "doc_id": "LEGI:LEGIARTI000054567279",
+                "title": "Code de la construction et de l'habitation — Article L31-10-2",
+                "valid_from": "2027-01-01",
+                "is_open_ended": true,
+                "state": "VIGUEUR",
+                "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000054567279"
+            },
+            "versions": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000036431652",
+                    "valid_from": "2018-01-01",
+                    "valid_to": "2024-04-01",
+                    "is_open_ended": false,
+                    "status": "superseded",
+                    "is_in_force_as_of": false
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI000054567279",
+                    "valid_from": "2027-01-01",
+                    "is_open_ended": true,
+                    "status": "in_force",
+                    "is_in_force_as_of": true
+                }
+            ],
+            "never_effective_versions": [
+                {
+                    "doc_id": "LEGI:LEGIARTI000036447688",
+                    "valid_from": "2020-01-01",
+                    "valid_to": "2018-12-31",
+                    "is_open_ended": false,
+                    "state": "MODIFIE_MORT_NE",
+                    "status": "never_effective",
+                    "is_in_force_as_of": false
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI000037993102",
+                    "valid_from": "2020-01-01",
+                    "valid_to": "2019-12-30",
+                    "is_open_ended": false,
+                    "state": "MODIFIE_MORT_NE",
+                    "status": "never_effective",
+                    "is_in_force_as_of": false
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI000053151472",
+                    "valid_from": "2027-01-01",
+                    "valid_to": "2026-07-29",
+                    "is_open_ended": false,
+                    "state": "MODIFIE_MORT_NE",
+                    "status": "never_effective",
+                    "is_in_force_as_of": false
+                }
+            ],
+            "amendment_warning": "A published amendment not yet consolidated into this indexed version may affect the requested date.",
+            "pending_amendments": [
+                {
+                    "doc_id": "JORF:JORFARTI000055398727",
+                    "source": "JORF",
+                    "id": "JORFARTI000055398727",
+                    "title": "LOI n° 2026-1330 du 30 décembre 2026 de finances pour 2027 - Article 20",
+                    "pub_date": "2026-12-31",
+                    "effective_date": "2027-04-01",
+                    "affects_target_dates": true,
+                    "official_url": "https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727"
+                }
+            ],
+            "normative_fate": {
+                "status": "never_effective",
+                "supreme_court_citations": { "total_constit": 0, "total_supreme": 0 }
+            }
+        });
+        let text = format_in_force_response("art. L31-10-2 CCH", &gw_payload, &ResponseMetadata::default());
+        assert!(text.contains("Version timeline (2 version(s)):"), "{text}");
+        assert!(text.contains("Never-effective versions (3 version(s), not put into force):"), "{text}");
+        assert!(
+            text.contains("- LEGI:LEGIARTI000036447688 | planned 2020-01-01, superseded/cancelled before entry 2018-12-31 | state: MODIFIE_MORT_NE"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- LEGI:LEGIARTI000037993102 | planned 2020-01-01, superseded/cancelled before entry 2019-12-30 | state: MODIFIE_MORT_NE"),
+            "{text}"
+        );
+        assert!(
+            text.contains("- LEGI:LEGIARTI000053151472 | planned 2027-01-01, superseded/cancelled before entry 2026-07-29 | state: MODIFIE_MORT_NE"),
+            "{text}"
+        );
+        assert!(!text.contains("2020-01-01 -> 2018-12-31"), "must never print raw reversed arrow:\n{text}");
+        assert!(
+            text.contains("Warning: A published amendment not yet consolidated into this indexed version may affect the requested date:"),
+            "{text}"
+        );
+        assert!(text.contains("JORF:JORFARTI000055398727"), "{text}");
+        assert!(text.contains("Normative Fate: status=never_effective"), "{text}");
+
+        // 2. Adversarial defensive guard (older gateway): 15 effective + 3 interleaved inverted
+        //    MODIFIE_MORT_NE + 1 positive-interval DISJOINT + 1 placeholder 2222-02-22,
+        //    ALSO duplicated in full_timeline. None may consume the 15 effective slots or duplicate!
+        let mut legacy_versions: Vec<Value> = Vec::new();
+        for i in 0..15u32 {
+            let y0 = 2005 + i;
+            let y1 = 2006 + i;
+            if i == 2 {
+                legacy_versions.push(json!({
+                    "doc_id": "LEGI:LEGIARTI000036447688",
+                    "valid_from": "2020-01-01",
+                    "valid_to": "2018-12-31",
+                    "status": "superseded",
+                    "is_in_force_as_of": true
+                }));
+                legacy_versions.push(json!({
+                    "doc_id": "LEGI:LEGIARTI000037993102",
+                    "valid_from": "2020-01-01",
+                    "valid_to": "2020-01-01",
+                    "status": "superseded",
+                    "is_in_force_as_of": false
+                }));
+                legacy_versions.push(json!({
+                    "doc_id": "LEGI:LEGIARTI000053151472",
+                    "valid_from": "2022-01-01",
+                    "valid_to": "2023-01-01",
+                    "state": "DISJOINT",
+                    "status": "never_effective",
+                    "is_in_force_as_of": false
+                }));
+                legacy_versions.push(json!({
+                    "doc_id": "LEGI:LEGIARTI_MORT_2222",
+                    "valid_from": "2222-02-22",
+                    "is_open_ended": false,
+                    "status": "abrogated",
+                    "is_in_force_as_of": false
+                }));
+            }
+            legacy_versions.push(json!({
+                "doc_id": format!("LEGI:EFF_{i:02}"),
+                "valid_from": format!("{y0:04}-01-01"),
+                "valid_to": format!("{y1:04}-01-01"),
+                "status": if i == 14 { "in_force" } else { "superseded" },
+                "is_in_force_as_of": i == 14
+            }));
+        }
+        let legacy_payload = json!({
+            "status": "in_force",
+            "in_force": true,
+            "as_of_date": "2019-06-01",
+            "versions": legacy_versions.clone(),
+            "full_timeline": legacy_versions
+        });
+        let legacy_text = format_in_force_response("art. L31-10-2 CCH", &legacy_payload, &ResponseMetadata::default());
+        assert!(legacy_text.contains("Version timeline (15 version(s)):"), "{legacy_text}");
+        assert!(legacy_text.contains("15. LEGI:EFF_14 | 2019-01-01 -> 2020-01-01 | status: in_force [ACTIVE]"), "{legacy_text}");
+        assert!(!legacy_text.contains("more version(s) omitted"), "never-effective rows must not steal effective slots:\n{legacy_text}");
+        assert!(legacy_text.contains("Never-effective versions (4 version(s), not put into force):"), "{legacy_text}");
+        assert_eq!(legacy_text.matches("LEGI:LEGIARTI000036447688").count(), 1, "must dedup across versions + full_timeline:\n{legacy_text}");
+        assert!(!legacy_text.contains("LEGIARTI000036447688 | 2020-01-01 -> 2018-12-31"), "{legacy_text}");
+        assert!(!legacy_text.contains("LEGIARTI000036447688 | planned 2020-01-01, superseded/cancelled before entry 2018-12-31 | status: never_effective [ACTIVE]"), "{legacy_text}");
+        assert!(legacy_text.contains("LEGI:LEGIARTI000053151472 | planned 2022-01-01 -> 2023-01-01 (never entered into force) | state: DISJOINT"), "{legacy_text}");
+        assert!(legacy_text.contains("LEGI:LEGIARTI_MORT_2222 | planned 2222-02-22 (never entered into force)"), "{legacy_text}");
+
+        // 3. Negative guard: future 2222-02-22 VIGUEUR_DIFF / not_yet_in_force rows MUST stay in
+        //    effective timeline and NEVER be misclassified as never-effective.
+        let diff_2222_payload = json!({
+            "status": "in_force",
+            "in_force": true,
+            "versions": [
+                {
+                    "doc_id": "LEGI:LEGIARTI_CURR",
+                    "valid_from": "2026-01-01",
+                    "is_open_ended": true,
+                    "status": "in_force",
+                    "is_in_force_as_of": true
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI_DIFF_2222_OPEN",
+                    "valid_from": "2222-02-22",
+                    "is_open_ended": true,
+                    "state": "VIGUEUR_DIFF",
+                    "status": "not_yet_in_force",
+                    "is_in_force_as_of": false
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI_DIFF_2222_UNHYDRATED",
+                    "valid_from": "2222-02-22",
+                    "is_open_ended": false,
+                    "status": "not_yet_in_force",
+                    "is_in_force_as_of": false
+                },
+                {
+                    "doc_id": "LEGI:LEGIARTI_DIFF_2222_STATE_GUARD",
+                    "valid_from": "2222-02-22",
+                    "is_open_ended": false,
+                    "state": "VIGUEUR_DIFF",
+                    "status": "superseded",
+                    "is_in_force_as_of": false
+                }
+            ]
+        });
+        let diff_2222_text = format_in_force_response("art. X", &diff_2222_payload, &ResponseMetadata::default());
+        assert!(diff_2222_text.contains("Version timeline (4 version(s)):"), "{diff_2222_text}");
+        assert!(diff_2222_text.contains("LEGI:LEGIARTI_DIFF_2222_OPEN | 2222-02-22 -> open-ended | status: not_yet_in_force"), "{diff_2222_text}");
+        assert!(diff_2222_text.contains("LEGI:LEGIARTI_DIFF_2222_UNHYDRATED | 2222-02-22 -> — | status: not_yet_in_force"), "{diff_2222_text}");
+        assert!(diff_2222_text.contains("LEGI:LEGIARTI_DIFF_2222_STATE_GUARD | 2222-02-22 -> — | status: superseded"), "{diff_2222_text}");
+        assert!(!diff_2222_text.contains("Never-effective versions"), "VIGUEUR_DIFF 2222-02-22 rows must NOT be classified as never-effective:\n{diff_2222_text}");
+    }
+
+    #[test]
+    fn format_search_emits_normative_badges_and_per_hit_official_url_while_deduping_attribution() {
+        let payload = json!({
+            "results": [
+                {
+                    "doc_id": "JUDILIBRE:65f1519728057200093c442f",
+                    "source": "JUDILIBRE",
+                    "id": "65f1519728057200093c442f",
+                    "title": "Cour d'appel de Rennes",
+                    "state": "PUBLIE",
+                    "official_url": "https://www.courdecassation.fr/decision/65f1519728057200093c442f",
+                    "attribution": "Source : Cour de cassation — Judilibre, Licence Ouverte 2.0",
+                    "snippet": "Arrêt rendu par la cour d'appel de Rennes."
+                },
+                {
+                    "doc_id": "JORF:JORFARTI000055398727",
+                    "title": "Loi de finances pour 2027 - Article 20",
+                    "kind": "ARTICLE",
+                    "official_url": "https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727",
+                    "attribution": "Source : DILA — Journal officiel (JORF), Licence Ouverte 2.0",
+                    "snippet": "Article L. 31-10-2..."
+                },
+                {
+                    "doc_id": "CAPP:JURITEXT000006950607",
+                    "source": "CAPP",
+                    "id": "JURITEXT000006950607",
+                    "title": "CA Rennes"
+                },
+                {
+                    "doc_id": "KALI:KALIARTI000042598448",
+                    "source": "KALI",
+                    "id": "KALIARTI000042598448",
+                    "title": "Accord CDD"
+                }
+            ]
+        });
+        let text = format_search_response("PTZ Rennes", &payload, &ResponseMetadata::default(), false);
+        assert!(text.contains("[JUDILIBRE — Décision judiciaire]"), "{text}");
+        assert!(text.contains("[JORF — Journal officiel]"), "badge must also infer source from doc_id prefix:\n{text}");
+        assert!(text.contains("[CAPP — Cour d'appel]"), "{text}");
+        assert!(text.contains("[KALI — Convention collective]"), "{text}");
+        assert!(text.contains("official_url: https://www.courdecassation.fr/decision/65f1519728057200093c442f"), "{text}");
+        assert!(text.contains("official_url: https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727"), "{text}");
+        assert!(!text.contains("   attribution:"), "per-hit attribution must stay deduplicated in footer:\n{text}");
+        assert!(text.contains("Attribution: Source : Cour de cassation — Judilibre, Licence Ouverte 2.0 | Source : DILA — Journal officiel (JORF), Licence Ouverte 2.0\n"), "{text}");
     }
 }

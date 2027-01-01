@@ -232,6 +232,82 @@ pub struct DiffRequest {
     pub date_to: Option<String>,
 }
 
+/// Additive pending `JORF` amendment surfaced by Gateway on `POST /v1/diff` and future-dated
+/// `POST /v1/in-force` when an indexed consolidated `LEGI` version lags a published amendment.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAmendment {
+    pub doc_id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pub_date: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_date: Option<String>,
+    #[serde(default)]
+    pub affects_target_dates: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+}
+
+/// Additive `never_effective_versions` entry surfaced by Gateway on `POST /v1/in-force`
+/// (preserving raw `valid_from`, `valid_to`, and hydrated DILA `state` such as `MODIFIE_MORT_NE`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NeverEffectiveVersionView {
+    pub doc_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<String>,
+    #[serde(default)]
+    pub is_open_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pub_date: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub is_in_force_as_of: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub official_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attribution: Option<String>,
+}
+
+/// Typed optional overlay for additive pending-amendment fields on `POST /v1/diff`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffAmendmentOverlay {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amendment_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_amendments: Vec<PendingAmendment>,
+}
+
+/// Typed optional overlay for additive timeline/amendment fields on `POST /v1/in-force`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InForceTimelineOverlay {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never_effective_versions: Vec<NeverEffectiveVersionView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amendment_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_amendments: Vec<PendingAmendment>,
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct TopupLinkRequest {
     #[serde(skip_serializing_if = "Option::is_none")]

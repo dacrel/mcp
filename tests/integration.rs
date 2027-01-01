@@ -4112,10 +4112,11 @@ async fn account_balance_official_url_kind_headers_and_dataset_info_parity() {
     );
     let search_json: Value = search_http.json().await.unwrap();
     let search_text = search_json["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(search_text.contains("[LEGI — Texte consolidé]"));
     assert!(search_text.contains("kind: ARTICLE"));
     assert!(
-        !search_text.contains("official_url:"),
-        "search_law hits omit official_url to save tokens (get_document still includes it)"
+        search_text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"),
+        "search_law hits must surface per-hit official_url:\n{search_text}"
     );
     assert!(!search_text.contains("Rate limit:"), "rate-limit boilerplate stays out of agent text");
     assert_eq!(
@@ -6279,9 +6280,10 @@ async fn search_law_snippets_default_override_legacy_fallback_and_structured_con
         !text.contains("highlights:"),
         "highlights already present in snippet must be dropped as redundant:\n{text}"
     );
+    assert!(text.contains("[LEGI — Texte consolidé]"));
     assert!(
-        !text.contains("official_url:"),
-        "search_law hits omit official_url to reduce token overhead:\n{text}"
+        text.contains("official_url: https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000032041571"),
+        "search_law hits must surface per-hit official_url:\n{text}"
     );
     assert!(
         text.contains("Attribution: Source : DILA — Légifrance (LEGI), Licence Ouverte 2.0\n"),
@@ -6803,6 +6805,9 @@ async fn audit_legal_brief_prompt_and_initialize_instructions_coverage() {
     );
     assert!(instructions.contains("402:share topup URL verbatim"));
     assert!(instructions.contains("low credits->top_up_credits(0cr)"));
+    assert!(instructions.contains("statutory FR keywords"));
+    assert!(instructions.contains("PTZ/DPE/RSA/CDD/35->trente-cinq"));
+    assert!(instructions.contains("get_citations(cited_by,JORF,recent)"));
     assert!(instructions.contains("ACCO archived"));
     assert!(instructions.contains("403 source_forbidden(CCDOC/HUDOC)"));
     assert!(instructions.contains("get_legal_playbook(workflow)=dacrel://skills/*"));
@@ -13327,4 +13332,275 @@ async fn runtime_env_overrides_positive_and_fail_closed_subprocess_checks() {
     assert!(status.success(), "positive stdio child exited with {status}");
 
     let _ = std::fs::remove_dir_all(&temp_root);
+}
+
+#[tokio::test]
+async fn wave1_diff_pending_amendments_in_force_never_effective_and_search_trust_signals() {
+    let app = Router::new()
+        .route(
+            "/v1/diff",
+            post(|| async {
+                Json(json!({
+                    "request_id": "req_w1_diff",
+                    "elapsed_ms": 12.5,
+                    "from": {
+                        "doc_id": "LEGI:LEGIARTI000054567279",
+                        "source": "LEGI",
+                        "id": "LEGIARTI000054567279",
+                        "title": "Code de la construction et de l'habitation — Article L31-10-2",
+                        "state": "VIGUEUR",
+                        "date_start": "2027-01-01",
+                        "date_end": "2999-01-01",
+                        "as_of_date": "2027-03-31",
+                        "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000054567279"
+                    },
+                    "to": {
+                        "doc_id": "LEGI:LEGIARTI000054567279",
+                        "source": "LEGI",
+                        "id": "LEGIARTI000054567279",
+                        "title": "Code de la construction et de l'habitation — Article L31-10-2",
+                        "state": "VIGUEUR",
+                        "date_start": "2027-01-01",
+                        "date_end": "2999-01-01",
+                        "as_of_date": "2027-04-01",
+                        "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000054567279"
+                    },
+                    "identical": true,
+                    "stats": {
+                        "words_before": 300,
+                        "words_after": 300,
+                        "words_added": 0,
+                        "words_deleted": 0,
+                        "changed_ratio": 0.0
+                    },
+                    "amendment_warning": "Same indexed text. A published amendment may affect these dates.",
+                    "pending_amendments": [
+                        {
+                            "doc_id": "JORF:JORFARTI000055398727",
+                            "source": "JORF",
+                            "id": "JORFARTI000055398727",
+                            "title": "LOI n° 2026-1330 du 30 décembre 2026 de finances pour 2027 - Article 20",
+                            "pub_date": "2026-12-31",
+                            "effective_date": "2027-04-01",
+                            "affects_target_dates": true,
+                            "official_url": "https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727",
+                            "excerpt": "L'article L. 31-10-2 du CCH est modifié à compter du 1er avril 2027."
+                        }
+                    ],
+                    "unified_markdown": "Texte consolidé identique."
+                }))
+            }),
+        )
+        .route(
+            "/v1/in-force",
+            post(|| async {
+                Json(json!({
+                    "request_id": "req_w1_inforce",
+                    "elapsed_ms": 4.2,
+                    "status": "in_force",
+                    "in_force": true,
+                    "as_of_date": "2027-04-01",
+                    "active_version": {
+                        "doc_id": "LEGI:LEGIARTI000054567279",
+                        "source": "LEGI",
+                        "id": "LEGIARTI000054567279",
+                        "title": "Code de la construction et de l'habitation — Article L31-10-2",
+                        "valid_from": "2027-01-01",
+                        "is_open_ended": true,
+                        "state": "VIGUEUR",
+                        "official_url": "https://www.legifrance.gouv.fr/codes/article_lc/LEGIARTI000054567279"
+                    },
+                    "versions": [
+                        {
+                            "doc_id": "LEGI:LEGIARTI000054567279",
+                            "valid_from": "2027-01-01",
+                            "is_open_ended": true,
+                            "status": "in_force",
+                            "is_in_force_as_of": true
+                        }
+                    ],
+                    "never_effective_versions": [
+                        {
+                            "doc_id": "LEGI:LEGIARTI000036447688",
+                            "valid_from": "2020-01-01",
+                            "valid_to": "2018-12-31",
+                            "state": "MODIFIE_MORT_NE",
+                            "status": "never_effective",
+                            "is_in_force_as_of": false
+                        },
+                        {
+                            "doc_id": "LEGI:LEGIARTI000037993102",
+                            "valid_from": "2020-01-01",
+                            "valid_to": "2019-12-30",
+                            "state": "MODIFIE_MORT_NE",
+                            "status": "never_effective",
+                            "is_in_force_as_of": false
+                        },
+                        {
+                            "doc_id": "LEGI:LEGIARTI000053151472",
+                            "valid_from": "2027-01-01",
+                            "valid_to": "2026-07-29",
+                            "state": "MODIFIE_MORT_NE",
+                            "status": "never_effective",
+                            "is_in_force_as_of": false
+                        }
+                    ],
+                    "amendment_warning": "A published amendment not yet consolidated into this indexed version may affect the requested date.",
+                    "pending_amendments": [
+                        {
+                            "doc_id": "JORF:JORFARTI000055398727",
+                            "source": "JORF",
+                            "id": "JORFARTI000055398727",
+                            "title": "LOI n° 2026-1330 du 30 décembre 2026 de finances pour 2027 - Article 20",
+                            "pub_date": "2026-12-31",
+                            "effective_date": "2027-04-01",
+                            "affects_target_dates": true,
+                            "official_url": "https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727"
+                        }
+                    ]
+                }))
+            }),
+        )
+        .route(
+            "/v1/search",
+            post(|| async {
+                Json(json!({
+                    "request_id": "req_w1_search",
+                    "elapsed_ms": 6.1,
+                    "mode": "hybrid",
+                    "count": 2,
+                    "results": [
+                        {
+                            "rank": 1,
+                            "doc_id": "JUDILIBRE:65f1519728057200093c442f",
+                            "source": "JUDILIBRE",
+                            "id": "65f1519728057200093c442f",
+                            "score": 41.2,
+                            "title": "Cour d'appel de Rennes",
+                            "state": "PUBLIE",
+                            "official_url": "https://www.courdecassation.fr/decision/65f1519728057200093c442f",
+                            "attribution": "Source : Cour de cassation — Judilibre, Licence Ouverte 2.0",
+                            "snippet": "Décision de la cour d'appel de Rennes."
+                        },
+                        {
+                            "rank": 2,
+                            "doc_id": "JORF:JORFARTI000055398727",
+                            "source": "JORF",
+                            "id": "JORFARTI000055398727",
+                            "score": 39.8,
+                            "title": "Loi de finances pour 2027 - Article 20",
+                            "kind": "ARTICLE",
+                            "pub_date": "2026-12-31",
+                            "official_url": "https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727",
+                            "attribution": "Source : DILA — Journal officiel (JORF), Licence Ouverte 2.0",
+                            "snippet": "Prêt à taux zéro pour les ménages de moins de trente-cinq ans."
+                        }
+                    ]
+                }))
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let api_url = format!("http://{addr}");
+    let client = ApiClient::new(&api_url, Duration::from_secs(5)).unwrap();
+    let server = McpServer::new(client);
+
+    // 1. diff_versions on L31-10-2 surfaces pending JORF amendment warning
+    let diff_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "diff_versions",
+                    "arguments": {
+                        "citation": "article L31-10-2 du code de la construction et de l'habitation",
+                        "date_from": "2027-03-31",
+                        "date_to": "2027-04-01"
+                    }
+                }
+            }),
+            Some("tok_w1"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(diff_resp["result"]["isError"], false);
+    let diff_txt = diff_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(diff_txt.contains("Status: identical (indexed text)"), "{diff_txt}");
+    assert!(
+        diff_txt.contains("Warning: Same indexed text. A published amendment may affect these dates:"),
+        "{diff_txt}"
+    );
+    assert!(diff_txt.contains("JORF:JORFARTI000055398727"), "{diff_txt}");
+    assert!(diff_txt.contains("effective_date: 2027-04-01"), "{diff_txt}");
+    assert!(
+        diff_txt.contains("official_url: https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727"),
+        "{diff_txt}"
+    );
+
+    // 2. check_in_force groups 3 MODIFIE_MORT_NE versions separately + surfaces pending amendment
+    let if_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "check_in_force",
+                    "arguments": {
+                        "citation": "article L31-10-2 du code de la construction et de l'habitation",
+                        "as_of_date": "2027-04-01"
+                    }
+                }
+            }),
+            Some("tok_w1"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(if_resp["result"]["isError"], false);
+    let if_txt = if_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(if_txt.contains("Version timeline (1 version(s)):"), "{if_txt}");
+    assert!(if_txt.contains("Never-effective versions (3 version(s), not put into force):"), "{if_txt}");
+    assert!(if_txt.contains("LEGI:LEGIARTI000036447688 | planned 2020-01-01, superseded/cancelled before entry 2018-12-31 | state: MODIFIE_MORT_NE"), "{if_txt}");
+    assert!(if_txt.contains("LEGI:LEGIARTI000037993102 | planned 2020-01-01, superseded/cancelled before entry 2019-12-30 | state: MODIFIE_MORT_NE"), "{if_txt}");
+    assert!(if_txt.contains("LEGI:LEGIARTI000053151472 | planned 2027-01-01, superseded/cancelled before entry 2026-07-29 | state: MODIFIE_MORT_NE"), "{if_txt}");
+    assert!(if_txt.contains("JORF:JORFARTI000055398727"), "{if_txt}");
+
+    // 3. search_law restores per-hit official_url + emits compact normative corpus badges
+    let search_resp = server
+        .handle_payload(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "search_law",
+                    "arguments": {
+                        "query": "PTZ prêt à taux zéro trente-cinq",
+                        "mode": "hybrid",
+                        "date": "2027-04-01"
+                    }
+                }
+            }),
+            Some("tok_w1"),
+        )
+        .await
+        .response
+        .unwrap();
+    assert_eq!(search_resp["result"]["isError"], false);
+    let search_txt = search_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(search_txt.contains("[JUDILIBRE — Décision judiciaire]"), "{search_txt}");
+    assert!(search_txt.contains("[JORF — Journal officiel]"), "{search_txt}");
+    assert!(search_txt.contains("official_url: https://www.courdecassation.fr/decision/65f1519728057200093c442f"), "{search_txt}");
+    assert!(search_txt.contains("official_url: https://www.legifrance.gouv.fr/jorf/id/JORFARTI000055398727"), "{search_txt}");
+    assert!(!search_txt.contains("   attribution:"), "{search_txt}");
+    assert!(search_txt.contains("Attribution: Source : Cour de cassation — Judilibre, Licence Ouverte 2.0 | Source : DILA — Journal officiel (JORF), Licence Ouverte 2.0\n"), "{search_txt}");
 }
